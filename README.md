@@ -51,6 +51,14 @@ your terminals and agents. You can also run SQL.
   (`SET SESSION TRANSACTION READ ONLY` for MySQL and MariaDB,
   `default_transaction_read_only` for PostgreSQL), so a write cannot slip through.
   The switch goes off again when you pick another container.
+- **Signs in by hand when it has to.** When a container refuses the automatic sign-in, its line in the
+  sidebar says so; click it to enter host, port, user, password and database, then **Test connection**
+  (it shows the server version and the user, or the exact error) and **Use this sign-in**. Any container
+  also offers **Sign in as another user…**. The host is seen from inside the container: empty means its
+  own server, and another host works when the container's network reaches it. By default the password
+  stays only in the tab's memory and is forgotten when the tab closes. **Remember in the system keyring**
+  keeps it in GNOME Keyring or KWallet instead (it needs `secret-tool`; the form says how to install it
+  when it is missing). The password is never stored in a plain file and never appears in a command line.
 - **Starts stopped containers.** Expand a stopped container and click the line to start it.
 
 The animation uses fictional data. [media/demo.mp4](media/demo.mp4) is the same animation in
@@ -80,6 +88,16 @@ and sends nothing off the computer.
   (`MYSQL_USER`, `MARIADB_USER`, DDEV's `db`), so browsing sees what the application sees. Root is used
   only after you switch on **Allow changes**. The container's tooltip says who reads and who writes.
   PostgreSQL images have no second user, so there it stays the image's user.
+- **Typed passwords.** A password from the sign-in form lives only in the tab's memory. For each query
+  it is written to a new file in a private folder (mode 700); the shell reads the file and deletes it at
+  once, before docker starts, and `docker exec -e DBX_PW` passes the password into the container. So no
+  password file stays on disk, and the password never appears in a command line or the process list.
+  While the query runs, the password is in the environment of that process inside the container, where
+  only the container's root can read it. Closing the tab forgets it, unless you chose **Remember in the
+  system keyring**: then the password is in your keyring (libsecret, through `secret-tool`, which reads
+  it from standard input), and `~/.config/herdr-app/data/db-explorer/signins.json` holds only host,
+  port, user and database. There is no plain-text fallback: without a keyring, nothing is remembered.
+  Remembering is not available on macOS yet.
 - **Mistakes.** Every session is read-only unless **Allow changes** is on, and the database server
   enforces it.
 
@@ -94,18 +112,54 @@ and sends nothing off the computer.
 
 ## Install
 
-You need Docker and the Herdr app.
+You need Docker and the Herdr app. Two programs are optional:
 
-```sh
-git clone https://github.com/AlexJoom/herdr-db-explorer.git
-ln -s "$PWD/herdr-db-explorer/mods/db-explorer" ~/.config/herdr-app/mods/db-explorer
-herdr-app check ~/.config/herdr-app/mods/db-explorer
-herdr-app do tab.new --mod db-explorer --name "DB Explorer"
+- **Node.js or Bun** makes the diagram layouts faster and keeps the window free while they run.
+- **secret-tool** lets the sign-in form remember passwords in your system keyring
+  (`sudo apt install libsecret-tools`; Fedora `sudo dnf install libsecret`; Arch `sudo pacman -S libsecret`).
+  Without it, typed sign-ins work and are forgotten when the tab closes.
+
+### With your agent (the Herdr way)
+
+In a terminal inside Herdr, give your coding agent this prompt. Use the copy button at the right of the box:
+
+```text
+Read ~/.config/herdr-app/AGENTS.md, then add this mod: https://github.com/AlexJoom/herdr-db-explorer
 ```
 
-You can also copy the folder instead of linking it. The command palette (Ctrl+Shift+P) has a
-**DB Explorer** entry. To open it with a key, merge `keys.json` into
-`~/.config/herdr-app/keys.json`.
+The agent reads [RECIPE.md](RECIPE.md) and all the files, copies the mod into
+`~/.config/herdr-app/mods/db-explorer`, checks it and opens it in a tab. The mod opens in a tab of its
+own, so your layout does not change.
+
+### By hand
+
+1. Copy the mod into Herdr and check it:
+   ```sh
+   git clone https://github.com/AlexJoom/herdr-db-explorer.git
+   cp -r herdr-db-explorer/mods/db-explorer ~/.config/herdr-app/mods/
+   herdr-app check ~/.config/herdr-app/mods/db-explorer
+   ```
+2. Open it:
+   ```sh
+   herdr-app do tab.new --mod db-explorer --name "DB Explorer"
+   ```
+   Later, the command palette (Ctrl+Shift+P) has a **DB Explorer** entry. To open it with a key, merge
+   `keys.json` into `~/.config/herdr-app/keys.json` (it binds Ctrl+Shift+D).
+
+To work on the mod, link the folder instead of copying it
+(`ln -s "$PWD/herdr-db-explorer/mods/db-explorer" ~/.config/herdr-app/mods/db-explorer`). Herdr does
+not reload tabs that are already open from a linked folder: open a new tab after a change.
+
+### Update
+
+Run `git pull` in your clone and copy the folder again (or, with a linked folder, open a new tab).
+
+### Remove it
+
+Close its tabs and delete `~/.config/herdr-app/mods/db-explorer/`. Its data is in
+`~/.config/herdr-app/data/db-explorer/` (saved diagram layouts, allowed Docker connections, remembered
+sign-ins without passwords); delete that folder too. Remembered passwords are in your keyring:
+`secret-tool clear service herdr-db-explorer`. If you merged `keys.json`, remove its two keys.
 
 ### Open a table directly
 

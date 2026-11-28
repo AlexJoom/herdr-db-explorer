@@ -128,6 +128,8 @@ const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
 // as positional arguments, so no value is ever parsed by a shell.
 function passwordLine(password, variable) {
   if (!password) return `${variable}=""`;
+  // A password typed in the sign-in form: docker passes it in as DBX_PW, never on a command line.
+  if (password.session) return `${variable}="\${DBX_PW:-}"`;
   if (password.env) {
     if (!ENV_NAME.test(password.env)) throw new Error("Not a valid variable name.");
     return `${variable}="\${${password.env}:-}"`;
@@ -141,8 +143,9 @@ export function mysqlScript(auth, { readOnly, limitRows }) {
   // over TCP inside the container. Root keeps the local socket, where it is usually allowed.
   // An option file in the container (DDEV's ~/.my.cnf) can set root's password and beat MYSQL_PWD:
   // application users start without option files.
-  const app = auth.user !== "root";
-  if (app) flags.push("--protocol=TCP", "-h127.0.0.1");
+  const app = auth.user !== "root" || Boolean(auth.host);
+  if (auth.host) flags.push("--protocol=TCP", `-h${safeHost(auth.host)}`, `-P${safePort(auth.port, 3306)}`);
+  else if (app) flags.push("--protocol=TCP", "-h127.0.0.1");
   const setup = [];
   if (readOnly) setup.push("SET SESSION TRANSACTION READ ONLY;");
   if (limitRows) setup.push(`SET SESSION sql_select_limit=${RESULT_LIMIT};`);
@@ -158,13 +161,14 @@ $S"` : "",
 }
 
 export function pgScript(auth, { readOnly }) {
+  const where = auth.host ? ` -h ${safeHost(auth.host)} -p ${safePort(auth.port, 5432)}` : "";
   const options = readOnly
     ? `-c default_transaction_read_only=on -c statement_timeout=${TIMEOUT_MS}`
     : `-c statement_timeout=${TIMEOUT_MS * 4}`;
   return [
     passwordLine(auth.password, "PGPASSWORD"),
     `export PGPASSWORD PGOPTIONS='${options}' PGCONNECT_TIMEOUT=5 PGAPPNAME=herdr-db-explorer`,
-    `psql -X -w -q --csv -P null='${NULL_MARK}' -v ON_ERROR_STOP=1 -U "$1" -d "\${2:-$1}" -c "$3" | head -c ${OUTPUT_LIMIT}`,
+    `psql${where} -X -w -q --csv -P null='${NULL_MARK}' -v ON_ERROR_STOP=1 -U "$1" -d "\${2:-$1}" -c "$3" | head -c ${OUTPUT_LIMIT}`,
   ].join("\n");
 }
 
@@ -174,8 +178,42 @@ export function dockerArgs(conn, database, sql, { readOnly = true, limitRows = f
   const auth = readOnly && conn.auth.read ? { ...conn.auth, ...conn.auth.read } : conn.auth;
   const script = conn.engine === "mysql" ? mysqlScript(auth, { readOnly, limitRows }) : pgScript(auth, { readOnly });
   const literal = auth.password?.literal ?? "";
-  return ["exec", conn.id, "sh", "-c", script, "sh", auth.user, database ?? "", sql, literal];
+  const env = auth.password?.session ? ["-e", "DBX_PW"] : [];
+  return ["exec", ...env, conn.id, "sh", "-c", script, "sh", auth.user, database ?? "", sql, literal];
 }
+
+// Host and port go into the script as text, so only plain values pass.
+export function safeHost(host) {
+  const h = String(host ?? "").trim();
+  if (!/^[A-Za-z0-9._:-]+$/.test(h)) throw new Error("The host may hold only letters, digits, dots, dashes, colons and underscores.");
+  return h;
+}
+
+export function safePort(port, fallback) {
+  const p = String(port ?? "").trim() || String(fallback);
+  if (!/^\d{1,5}$/.test(p) || Number(p) < 1 || Number(p) > 65535) throw new Error("The port must be a number from 1 to 65535.");
+  return p;
+}
+
+// The sign-in a person typed: the same user reads and writes (sessions stay read-only unless changes
+// are allowed), the password arrives as DBX_PW.
+export function manualAuth({ host, port, user, password, database }) {
+  const u = String(user ?? "").trim();
+  if (!u) throw new Error("Enter a user.");
+  return {
+    user: u,
+    password: password ? { session: true } : null,
+    database: String(database ?? "").trim(),
+    host: host && String(host).trim() ? safeHost(host) : "",
+    port: host && String(host).trim() && String(port ?? "").trim() ? safePort(port, "") : "",
+    manual: true,
+  };
+}
+
+// Does an error mean the sign-in was refused?
+export const isAuthError = (message) => /access denied|authentication failed|no password supplied|password authentication|role ".*" does not exist|unknown user|not allowed to connect/i.test(String(message ?? ""));
+
+export const versionSql = (engine) => (engine === "mysql" ? "SELECT VERSION() AS version, CURRENT_USER() AS who" : "select version() as version, current_user as who");
 
 export const signedInAs = (conn, readOnly = true) => (readOnly && conn.auth.read ? conn.auth.read.user : conn.auth.user);
 

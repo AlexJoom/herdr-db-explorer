@@ -69,7 +69,8 @@ structure or an SQL editor for the picked table or database.
   ("DELETE 3") shows as the result. After a write, the table list loads again.
 - Picking a database opens the SQL tab; picking a table opens Data (or stays on Structure).
   The SQL text is kept in `localStorage` per container and database.
-- Props: `container`, `database`, `table`, `tab`, `sql` open that place directly; `diagram`
+- Props: `container`, `database`, `table`, `tab`, `sql` open that place directly; `signin` opens the
+  sign-in form for `container`; `diagram`
   (`all`, `around`), `depth` (1–3), `layout` and `export` set up the diagram.
 - PostgreSQL partitions: every catalog query leaves out `relispartition` tables. A recursive query over
   `pg_inherits` gives each partitioned root its leaf count and the sum of `reltuples` and
@@ -124,6 +125,30 @@ structure or an SQL editor for the picked table or database.
   application user: MYSQL_USER/MARIADB_USER with its password variable, DDEV db/db); reads use it,
   root only with Allow changes. Application users run `mysql --no-defaults --protocol=TCP -h127.0.0.1`,
   because DDEV's `~/.my.cnf` holds root's password and beats MYSQL_PWD.
+
+- Manual sign-in: an expanded, running container gets a line after it: "Sign-in refused. Click to
+  enter user and password." (red, when loading failed with an authentication error), "Signed in as
+  <user>. Click to change." (accent) or "Sign in as another user…" (dim). The form replaces the main
+  area: Host (hint: seen from inside the container), Port (empty: 3306 or 5432), User, Password
+  (masked; Enter tests), Database, then **Test connection** (runs `SELECT VERSION(), CURRENT_USER()`
+  and shows "Connected: 8.4.13 as db@%" in green or the error in red), **Use this sign-in** (solid),
+  **Back to automatic sign-in** (when a typed sign-in is in use) and **Cancel**. Host and port must be
+  plain (letters, digits, `.`, `-`, `_`, `:`; port 1–65535) because they go into the script. The
+  password stays in the tab's memory only. For each command it is written to a new random file in
+  `data/db-explorer/secrets/<tab id>/` (folder 700), and the command runs as
+  `sh -c 'DBX_PW="$(cat "$1")"; rm -f "$1"; export DBX_PW; shift; exec docker "$@"'` with
+  `docker exec -e DBX_PW`: the file is gone before docker starts, and the password is never in a command
+  line. `close()` drops it from memory and removes the folder; at start, folders older than a day go.
+- Remember: a switch "Remember in the system keyring" above the buttons, usable only when
+  `command -v secret-tool` succeeds. Without it the switch is grey and a yellow line says how to install
+  it (apt `libsecret-tools`, dnf/pacman `libsecret`; on macOS: not available yet). On **Use**, the
+  password goes to `secret-tool store --label="DB Explorer: <user> on <container>" service
+  herdr-db-explorer container <id> user <user>` through standard input (the read-and-delete file), and
+  `data/db-explorer/signins.json` gets {container, host, port, user, database, password: true}. At
+  discovery, a saved entry becomes the container's sign-in; the password is looked up with
+  `secret-tool lookup` at the first query and kept in memory. The sidebar line says "(remembered)".
+  Turning the switch off, another user, or **Back to automatic sign-in** clears the keyring entry and
+  the file entry.
 
 ## Built from
 

@@ -24,15 +24,77 @@ async function docker(args, timeout = 60000) {
   return r;
 }
 
+// docker, with a typed password. The password lives only in this tab's memory. For each command it is
+// written to a new file in a private folder (mode 700), and the shell reads the file and deletes it at
+// once, before docker starts; `docker exec -e DBX_PW` passes it on. So no password file stays on disk,
+// and the password never appears in a command line.
+async function dockerWith(secret, args, timeout = 60000) {
+  if (!secret) return docker(args, timeout);
+  if (checking()) throw new Error("The app is checking this mod. It runs no command.");
+  if (secret.password == null && secret.keyring) {
+    secret.password = await keyringLookup(secret.keyring);
+    if (secret.password == null) throw new Error("The keyring has no password for this sign-in, or it stayed locked. Sign in again.");
+  }
+  await exec("sh", ["-c", 'umask 077; mkdir -p "$1" && chmod 700 "$1"', "sh", secret.dir]);
+  const file = `${secret.dir}/${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  await writeTextFile(file, secret.password, null);
+  try {
+    return await exec("sh", ["-c", 'DBX_PW="$(cat "$1")"; rm -f "$1"; export DBX_PW; shift; exec docker "$@"', "sh", file, ...args], { timeout });
+  } catch (e) {
+    throw new Error(`Could not run docker: ${messageOf(e)}`);
+  } finally {
+    exec("rm", ["-f", file]).catch(() => {});
+  }
+}
+
 // Safety gates every query passes: a remote Docker connection must be allowed first, and a
 // container that looks like production must be confirmed in this session.
 const gate = { blocked: null };
 const allowedFile = () => `${appHome()}/data/db-explorer/allowed-docker.json`;
 
+// Remembered sign-ins: the password goes to the system keyring (libsecret, through secret-tool); the
+// rest (host, port, user, database) goes to a small file that holds no password.
+const KEYRING_SERVICE = "herdr-db-explorer";
+const signinsFile = () => `${appHome()}/data/db-explorer/signins.json`;
+const keyringAttrs = (k) => ["service", KEYRING_SERVICE, "container", k.container, "user", k.user];
+
+async function keyringLookup(k) {
+  const r = await exec("secret-tool", ["lookup", ...keyringAttrs(k)], { timeout: 60000 }).catch(() => null);
+  return r && r.code === 0 && r.stdout ? r.stdout : null;
+}
+
+// secret-tool reads the password from standard input: the same private file, read and deleted at once.
+async function keyringStore(k, password, dir) {
+  await exec("sh", ["-c", 'umask 077; mkdir -p "$1" && chmod 700 "$1"', "sh", dir]);
+  const file = `${dir}/${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+  await writeTextFile(file, password, null);
+  try {
+    const r = await exec("sh", ["-c", 'f="$1"; shift; secret-tool store "$@" < "$f"; s=$?; rm -f "$f"; exit $s', "sh", file,
+      `--label=DB Explorer: ${k.user} on ${k.container}`, ...keyringAttrs(k)], { timeout: 60000 });
+    if (r.code !== 0) throw new Error(r.stderr.trim() || "The keyring did not take the password.");
+  } finally {
+    exec("rm", ["-f", file]).catch(() => {});
+  }
+}
+
+const keyringClear = (k) => exec("secret-tool", ["clear", ...keyringAttrs(k)], { timeout: 30000 }).catch(() => null);
+
+async function readSignins() {
+  try { return JSON.parse((await readTextFile(signinsFile())) || "[]"); } catch { return []; }
+}
+
+async function writeSignins(change) {
+  await exec("mkdir", ["-p", `${appHome()}/data/db-explorer`]);
+  const old = await readTextFile(signinsFile()).catch(() => null);
+  let list = [];
+  try { list = JSON.parse(old || "[]"); } catch { list = []; }
+  await writeTextFile(signinsFile(), JSON.stringify(change(list), null, 2), old);
+}
+
 async function runSql(conn, database, sql, options) {
   if (gate.blocked) throw new Error(gate.blocked);
   if (conn.production && !conn.confirmed) throw new Error("This container looks like production. Confirm it in the sidebar first.");
-  const r = await docker(L.dockerArgs(conn, database, sql, options));
+  const r = await dockerWith(conn.auth.password?.session ? conn.secret : null, L.dockerArgs(conn, database, sql, options));
   const err = L.errorText(r.stderr);
   if (err) throw new Error(err);
   if (r.code !== 0 && !r.stdout) throw new Error(r.stderr.trim() || `The command stopped with code ${r.code}.`);
@@ -64,6 +126,28 @@ export default class DbExplorer extends View {
     this.filterInput = this.input("filter", "Filter tables", { change: (v) => { this.filter = v; } });
     this.filter = "";
     this.searchInput = this.input("search", "Search all rows, press Enter", { submit: (v, cx) => { this.data.search = v.trim(); this.loadRows(cx); } });
+    // The sign-in form, for when the automatic sign-in does not work.
+    this.signin = null;
+    this.form = {
+      host: this.input("f-host", "", {}),
+      port: this.input("f-port", "", {}),
+      user: this.input("f-user", "", {}),
+      password: this.input("f-password", "", { submit: (_v, cx) => this.testSignin(cx) }),
+      database: this.input("f-database", "", {}),
+    };
+    this.form.password.set_masked(true);
+    this.secretDir = `${appHome()}/data/db-explorer/secrets/${Math.random().toString(36).slice(2, 10)}`;
+    this.keyring = { available: false, mac: false };
+    this.remember = false;
+    if (!checking()) {
+      exec("sh", ["-c", 'command -v secret-tool >/dev/null && echo yes; uname -s']).then((r) => {
+        this.keyring = { available: r.stdout.includes("yes"), mac: r.stdout.includes("Darwin") };
+      }).catch(() => {});
+    }
+    if (!checking()) {
+      // Private files of tabs that ended without closing (a crash) go after a day.
+      exec("sh", ["-c", 'd="$1"; [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 -mtime +0 -exec rm -rf {} + ; true', "sh", `${appHome()}/data/db-explorer/secrets`]).catch(() => {});
+    }
 
     const t = theme();
     this.editor = EditorState.new({
@@ -108,10 +192,21 @@ export default class DbExplorer extends View {
         const ids = (await docker(["ps", "-aq"], 20000)).stdout.split(/\s+/).filter(Boolean);
         const inspect = ids.length ? (await docker(["inspect", ...ids], 20000)).stdout : "[]";
         this.conns = L.parseContainers(inspect);
+        for (const saved of await readSignins()) {
+          const conn = this.conns.find((c) => c.id === saved.container);
+          if (!conn) continue;
+          try {
+            conn.autoAuth = conn.auth;
+            conn.auth = L.manualAuth({ ...saved, password: saved.password ? "keyring" : "" });
+            conn.secret = saved.password ? { dir: this.secretDir, password: null, keyring: { container: conn.id, user: saved.user } } : null;
+            conn.remembered = true;
+          } catch { /* an entry that no longer passes the checks is ignored */ }
+        }
         this.connsError = this.conns.length ? null : "No MySQL, MariaDB or Postgres containers found.";
         const wanted = props()?.container;
         const first = this.conns.find((c) => c.id === wanted) ?? (this.conns.filter((c) => c.running).length === 1 ? this.conns.find((c) => c.running) : null);
         if (first && !this.open[first.id]) this.toggleConn(first, cx);
+        if (first && props()?.signin) this.openSignin(first, cx);
       } catch (e) {
         this.connsError = messageOf(e);
       }
@@ -432,6 +527,161 @@ export default class DbExplorer extends View {
     }
   }
 
+  // ---------------------------------------------------------------- manual sign-in
+
+  openSignin(conn, cx) {
+    const f = this.form;
+    const a = conn.auth;
+    f.host.set_value(a.manual ? a.host : "");
+    f.port.set_value(a.manual ? String(a.port || "") : "");
+    f.user.set_value(a.manual ? a.user : L.signedInAs(conn));
+    f.password.set_value("");
+    f.database.set_value(a.database ?? "");
+    this.signin = { connId: conn.id, testing: false, result: null };
+    this.remember = Boolean(conn.remembered);
+    cx.notify();
+  }
+
+  candidate() {
+    const f = this.form;
+    return L.manualAuth({ host: f.host.value(), port: f.port.value(), user: f.user.value(), password: f.password.value(), database: f.database.value() });
+  }
+
+  testSignin(cx) {
+    const sg = this.signin;
+    const conn = sg && this.conn(sg.connId);
+    if (!conn || sg.testing) return;
+    let auth;
+    try { auth = this.candidate(); } catch (e) { sg.result = { ok: false, text: messageOf(e) }; cx.notify(); return; }
+    sg.testing = true;
+    sg.result = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        if (gate.blocked) throw new Error(gate.blocked);
+        const secret = auth.password ? { dir: this.secretDir, password: this.form.password.value() } : null;
+        const probe = { ...conn, auth };
+        const r = await dockerWith(secret, L.dockerArgs(probe, auth.database, L.versionSql(conn.engine)), 20000);
+        const err = L.errorText(r.stderr);
+        if (err) throw new Error(err);
+        const [version, who] = L.parseOutput(conn.engine, r.stdout).rows[0] ?? [];
+        sg.result = { ok: true, text: `Connected: ${String(version ?? "").split(" ")[0]} as ${who ?? auth.user}` };
+      } catch (e) {
+        const m = messageOf(e);
+        sg.result = { ok: false, text: L.isAuthError(m) ? `${m}. Check the user and the password.` : m };
+      }
+      sg.testing = false;
+      cx.notify();
+    });
+  }
+
+  useSignin(cx) {
+    const sg = this.signin;
+    const conn = sg && this.conn(sg.connId);
+    if (!conn) return;
+    let auth;
+    try { auth = this.candidate(); } catch (e) { sg.result = { ok: false, text: messageOf(e) }; cx.notify(); return; }
+    cx.spawn(async (cx) => {
+      try {
+        const password = this.form.password.value();
+        const k = { container: conn.id, user: auth.user };
+        if (conn.remembered && conn.auth.manual && (conn.auth.user !== auth.user || !this.remember)) await this.forgetSignin(conn);
+        if (this.remember && this.keyring.available) {
+          if (auth.password) await keyringStore(k, password, this.secretDir);
+          await writeSignins((list) => [...list.filter((x) => x.container !== conn.id),
+            { container: conn.id, host: auth.host, port: auth.port, user: auth.user, database: auth.database, password: Boolean(auth.password) }]);
+          conn.remembered = true;
+        }
+        conn.secret = auth.password ? { dir: this.secretDir, password, keyring: conn.remembered ? k : null } : null;
+        conn.autoAuth ??= conn.auth;
+        conn.auth = auth;
+        this.form.password.set_value("");
+        this.signin = null;
+        this.open[conn.id] = { expanded: true, dbs: {} };
+        if (conn.running) this.loadDatabases(conn, cx);
+      } catch (e) {
+        sg.result = { ok: false, text: messageOf(e) };
+      }
+      cx.notify();
+    });
+  }
+
+  automaticSignin(cx) {
+    const conn = this.conn(this.signin?.connId);
+    if (!conn?.autoAuth) return;
+    conn.auth = conn.autoAuth;
+    delete conn.autoAuth;
+    delete conn.secret;
+    if (conn.remembered) this.forgetSignin(conn);
+    this.signin = null;
+    this.open[conn.id] = { expanded: true, dbs: {} };
+    if (conn.running) this.loadDatabases(conn, cx);
+    cx.notify();
+  }
+
+  // Takes a remembered sign-in out of the keyring and the sign-ins file.
+  async forgetSignin(conn) {
+    const saved = (await readSignins()).find((x) => x.container === conn.id);
+    if (saved) await keyringClear({ container: conn.id, user: saved.user });
+    await writeSignins((list) => list.filter((x) => x.container !== conn.id)).catch(() => {});
+    conn.remembered = false;
+  }
+
+  // The typed passwords leave with the tab: memory is dropped, and the private folder goes (it holds a
+  // file only for the moment a command starts).
+  async close() {
+    for (const conn of this.conns ?? []) delete conn.secret;
+    await exec("rm", ["-rf", this.secretDir]).catch(() => {});
+  }
+
+  // "Remember": only with a system keyring. Without one, say what to install; nothing is saved then.
+  rememberRow(t) {
+    const kr = this.keyring;
+    const on = this.remember && kr.available;
+    const toggle = h_flex().id("dbx-remember").gap(8).items_center().px(6).h(28).rounded(6)
+      .when(kr.available, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.remember = !this.remember; cx.notify(); }))
+      .child(div().w(28).h(16).rounded(8).p(2).flex().bg(on ? t.accent : t.border).when(on, (e) => e.justify_end())
+        .child(div().w(12).h(12).rounded(6).bg(t.background)))
+      .child(div().text_size(12).text_color(kr.available ? t.foreground : t.dim).child("Remember in the system keyring"));
+    const hint = kr.available
+      ? (on ? "The password goes to your keyring (GNOME Keyring or KWallet); host, port, user and database go to a file without it." : "Off: the sign-in is forgotten when the tab closes.")
+      : kr.mac
+        ? "Remembering sign-ins is not available on macOS yet. The sign-in is forgotten when the tab closes."
+        : "To remember sign-ins, install secret-tool: sudo apt install libsecret-tools (Fedora: sudo dnf install libsecret, Arch: sudo pacman -S libsecret), then open a new tab. Until then, the sign-in works and is forgotten when the tab closes.";
+    return v_flex().gap(4).child(toggle).child(div().max_w(560).pl(6).text_size(11).text_color(kr.available ? t.dim : t.ansi3).child(hint));
+  }
+
+  signinView(t) {
+    const sg = this.signin;
+    const conn = this.conn(sg.connId);
+    const field = (label, key, hint) => v_flex().gap(4)
+      .child(h_flex().gap(8).items_baseline().child(div().text_size(11).text_color(t.muted).child(label)).when(Boolean(hint), (e) => e.child(div().text_size(10).text_color(t.dim).child(hint))))
+      .child(this.inputBox(`f-${key}`, this.form[key], t, 360));
+    const button = (id, label, onClick, primary = false) => div().id(id).h(28).px(12).flex().items_center().rounded(6).text_size(12)
+      .border_1().border_color(primary ? t.accent : t.border).bg(primary ? t.accent : t.background)
+      .text_color(primary ? t.accent_foreground : t.foreground).cursor_pointer().hover((s) => s.bg(primary ? t.accent : t.hover))
+      .on_click((_e, cx) => onClick(cx)).child(label);
+    const r = sg.result;
+    return v_flex().id("dbx-signin").flex_1().min_w(0).h_full().overflow_y_scrollbar().p(28).gap(18)
+      .child(v_flex().gap(6)
+        .child(div().text_size(16).font_semibold().child(`Sign in to ${conn.id}`))
+        .child(div().text_size(12).text_color(t.muted).child("Use this when the automatic sign-in does not work, or to connect as another user.")))
+      .child(v_flex().gap(12)
+        .child(field("Host", "host", "seen from inside the container; empty means its own server"))
+        .child(field("Port", "port", conn.engine === "mysql" ? "empty means 3306" : "empty means 5432"))
+        .child(field("User", "user"))
+        .child(field("Password", "password", "Enter tests the connection"))
+        .child(field("Database", "database", "optional")))
+      .child(this.rememberRow(t))
+      .child(h_flex().gap(8)
+        .child(button("dbx-test", sg.testing ? "Testing…" : "Test connection", (cx) => this.testSignin(cx)))
+        .child(button("dbx-use", "Use this sign-in", (cx) => this.useSignin(cx), true))
+        .when(Boolean(conn.autoAuth), (e) => e.child(button("dbx-auto", "Back to automatic sign-in", (cx) => this.automaticSignin(cx))))
+        .child(button("dbx-cancel", "Cancel", (cx) => { this.signin = null; cx.notify(); })))
+      .when(Boolean(r), (e) => e.child(div().text_size(12).text_color(r.ok ? t.done : t.ansi1).child(r.text)))
+      .child(div().text_size(11).text_color(t.dim).max_w(560).child("Unless it is remembered in the keyring, the password stays only in this tab's memory and is forgotten when the tab closes. For each query it passes through a private file that is deleted the moment it is read. It never appears in a command line. Sessions stay read-only unless you allow changes."));
+  }
+
   activeGrid() { return this.tab === "data" ? this.data.grid : this.tab === "sql" ? this.sql.grid : null; }
 
   clickTree(key, cx) {
@@ -442,6 +692,7 @@ export default class DbExplorer extends View {
     else if (row.kind === "table") this.openTable({ connId: row.conn.id, db: row.db, table: row.table }, cx);
     else if (row.kind === "start") this.startContainer(row.conn, cx);
     else if (row.kind === "confirm") this.confirmProduction(row.conn, cx);
+    else if (row.kind === "signin") this.openSignin(row.conn, cx);
   }
 
   copy(text, cx) {
@@ -481,10 +732,10 @@ export default class DbExplorer extends View {
       return base.pl(8).pt(4).child(div().flex_none().text_size(10).font_semibold().text_color(t.dim).child(row.project.toUpperCase()))
         .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(L.shortFolder(row.folder)));
     }
-    if (row.kind === "note" || row.kind === "start" || row.kind === "confirm") {
-      const color = row.kind === "start" ? t.accent : row.kind === "confirm" ? t.ansi1 : row.tone === "error" ? t.ansi1 : t.dim;
+    if (row.kind === "note" || row.kind === "start" || row.kind === "confirm" || row.kind === "signin") {
+      const color = row.kind === "start" || row.tone === "accent" ? t.accent : row.kind === "confirm" ? t.ansi1 : row.tone === "error" ? t.ansi1 : t.dim;
       return base.pl(14 + row.depth * 14).text_size(11).text_color(color).tooltip(row.text)
-        .when(row.kind === "start" || row.kind === "confirm", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .when(row.kind === "start" || row.kind === "confirm" || row.kind === "signin", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
         .child(div().min_w(0).truncate().child(row.text));
     }
     if (row.kind === "conn") {
@@ -520,6 +771,14 @@ export default class DbExplorer extends View {
     const withStart = [];
     for (const row of rows) {
       withStart.push(row);
+      if (row.kind === "conn" && row.expanded && row.conn.running && !(row.conn.production && !row.conn.confirmed)) {
+        const cs = this.open[row.conn.id];
+        const refused = cs?.error && L.isAuthError(cs.error);
+        withStart.push({
+          kind: "signin", key: `g/${row.conn.id}`, depth: 1, conn: row.conn, tone: refused ? "error" : row.conn.auth.manual ? "accent" : "dim",
+          text: refused ? "Sign-in refused. Click to enter user and password." : row.conn.auth.manual ? `Signed in as ${row.conn.auth.user}${row.conn.remembered ? " (remembered)" : ""}. Click to change.` : "Sign in as another user…",
+        });
+      }
       if (row.kind === "conn" && row.expanded && row.conn.production && !row.conn.confirmed) {
         withStart.push({ kind: "confirm", key: `p/${row.conn.id}`, depth: 1, text: "Looks like production. Click to connect (read-only).", conn: row.conn });
         continue;
@@ -745,7 +1004,7 @@ export default class DbExplorer extends View {
   render(cx) {
     const t = theme();
     const busy = this.discovering || Object.values(this.open).some((c) => c.loading || Object.values(c.dbs ?? {}).some((d) => d.loading));
-    const main = !this.sel
+    const main = this.signin ? this.signinView(t) : !this.sel
       ? this.welcome(t)
       : v_flex().flex_1().min_w(0).h_full().min_h(0)
         .child(this.header(t))

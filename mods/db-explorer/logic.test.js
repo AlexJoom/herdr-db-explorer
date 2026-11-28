@@ -228,3 +228,25 @@ test("application users connect over TCP without option files; root keeps the so
   const write = dockerArgs(conn, "db", "delete from t", { readOnly: false })[4];
   assert.doesNotMatch(write, /--no-defaults|--protocol=TCP/);
 });
+
+test("manual sign-in: password through DBX_PW, host and port checked", async () => {
+  const { manualAuth, dockerArgs, isAuthError } = await import("./logic.js");
+  const auth = manualAuth({ host: "127.0.0.1", port: "3307", user: "report", password: "s3cret", database: "shop" });
+  assert.deepEqual(auth.password, { session: true });
+  const args = dockerArgs({ id: "db", engine: "mysql", auth }, "shop", "select 1");
+  assert.deepEqual(args.slice(0, 4), ["exec", "-e", "DBX_PW", "db"]);
+  assert.match(args[6], /P="\$\{DBX_PW:-\}"/);
+  assert.match(args[6], /--no-defaults/);
+  assert.match(args[6], /-h127\.0\.0\.1 -P3307/);
+  assert.ok(!args.join(" ").includes("s3cret"), "the password never appears in the arguments");
+  const pg = dockerArgs({ id: "p", engine: "pg", auth: manualAuth({ host: "db.internal", port: "", user: "app", password: "x" }) }, "app", "select 1");
+  assert.match(pg[6], /psql -h db\.internal -p 5432/);
+  assert.match(pg[6], /PGPASSWORD="\$\{DBX_PW:-\}"/);
+  assert.throws(() => manualAuth({ host: "x; rm -rf /", user: "a" }));
+  assert.throws(() => manualAuth({ host: "h", port: "99999", user: "a" }));
+  assert.throws(() => manualAuth({ user: "" }));
+  assert.equal(manualAuth({ user: "a" }).host, "");
+  assert.equal(isAuthError("Access denied for user 'db'@'127.0.0.1' (using password: YES)"), true);
+  assert.equal(isAuthError('password authentication failed for user "app"'), true);
+  assert.equal(isAuthError("Table 'x' doesn't exist"), false);
+});
