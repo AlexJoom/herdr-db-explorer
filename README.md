@@ -19,6 +19,10 @@ your terminals and agents. You can also run SQL.
   with a link to the table they point to.
 - **Runs SQL.** An editor with syntax highlighting. Ctrl+Enter (or **Run**) runs the selection, or
   the statement under the cursor. Each database keeps its own SQL text. Results show up to 1,000 rows.
+- **Draws the database diagram.** Tables as boxes with their columns, keys and types; foreign keys as
+  lines with only horizontal and vertical segments. A referenced table sits left of the tables that
+  point to it. Draw all tables, or one table with its neighbours ("Around"). Zoom with the buttons,
+  Ctrl+wheel or a pinch; **Fit** shows the whole diagram. Click a table to put it in focus.
 - **Is read-only by default.** Statements that change data run only after you switch on
   **Allow changes**. The server enforces read-only mode too
   (`SET SESSION TRANSACTION READ ONLY` for MySQL and MariaDB,
@@ -50,7 +54,7 @@ herdr-app do tab.new --mod db-explorer --name "wp_posts" \
   --props '{"container":"ddev-mysite-db","database":"db","table":"wp_posts","tab":"structure"}'
 ```
 
-`tab` is `data`, `structure` or `sql`. `sql` puts a query in the editor and runs it.
+`tab` is `data`, `structure`, `sql` or `diagram`. `sql` puts a query in the editor and runs it.
 
 ## Limits
 
@@ -65,6 +69,11 @@ The idea, the sidebar layout, the table grid and parts of the logic (the CSV par
 catalog queries, the row query with search and the column widths) come from
 [herdr-postgres](https://github.com/tedeling/herdr-postgres) by **Thies Edeling**, under the MIT
 License. Thank you.
+
+The diagram uses the method of the [DBeaver](https://github.com/dbeaver/dbeaver) diagram (Apache
+License 2.0): a layered graph layout in the Sugiyama style, as in Eclipse Draw2D's
+`DirectedGraphLayout`, with orthogonal connections. `diagram.js` is a new implementation of that
+method in JavaScript; it contains no DBeaver code.
 
 ## Development
 

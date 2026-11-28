@@ -34,6 +34,15 @@ structure or an SQL editor for the picked table or database.
   **Allow changes** switch (red when on, with a red banner "Changes are allowed on … Statements run
   for real."), and "9 rows · 970 ms" on the right. Errors appear in a red line. Then the grid.
 
+- **Diagram.** A 40px toolbar: **All tables**, **Around <table>** (when a table is picked), zoom
+  − / 100% / + / **Fit**, "37 tables · 36 foreign keys" and **Load again**. Below it a canvas on the
+  theme `canvas` color that scrolls both ways. Each table is a box on `surface` with a 28px header on
+  `raised` (the focused table: `selected` header and a 2px accent border), then up to 14 rows of 20px:
+  a PK (yellow, ansi3) or FK (magenta, ansi5) marker, the name (semibold for keys) and the short type
+  on the right; "… 12 more columns" below. Lines are 1.25px in `input` color; lines of the focused
+  or hovered table are 2px accent and drawn on top. A 6px dot marks the foreign key end, a 2×10px bar
+  the referenced end.
+
 ## How it behaves
 
 - Discovery: `docker ps -aq` and `docker inspect`. An image counts as MySQL when it matches
@@ -55,12 +64,25 @@ structure or an SQL editor for the picked table or database.
 - Picking a database opens the SQL tab; picking a table opens Data (or stays on Structure).
   The SQL text is kept in `localStorage` per container and database.
 - Props: `container`, `database`, `table`, `tab`, `sql` open that place directly.
+- Diagram data: all columns of the base tables and all foreign keys of the database, in two queries.
+  "Around" is the default when a table is picked and the database has more than 40 tables; "All" with
+  more than 120 tables asks first. Layout (`diagram.js`): break cycles with a depth-first search;
+  longest-path layers with the referenced table to the left, sources moved next to their first child;
+  dummy nodes on long links; 8 barycenter sweeps; columns as wide as their widest box plus a routing
+  gap of max(72, tracks × 8 + 40); rows pulled to the middle of their neighbours, then shifted so the
+  top box is at y = 0; each link leaves the child's left side at the foreign key row and enters the
+  parent's right side at the referenced row, and each vertical segment gets its own track in its gap.
+  Tables without foreign keys go in a grid below. Self references get a small loop on the right.
+  Ctrl+wheel and pinch zoom (25%–200%); a click on a box makes it the focus.
 
 ## Built from
 
 - `main.js`: the view. `v_virtual_list` for the sidebar and both grids (clicks through
   `on_item_click`), `InputState` for the filter and search, `EditorState`/`Editor` for SQL,
   `exec("docker", …)`, `notify` for "Copied", `localStorage`.
+- `diagram.js`: the layout, pure functions. `diagram-view.js`: the Diagram tab, boxes and line
+  segments as absolutely placed divs (`.absolute().left().top()`) inside one `overflow_scrollbar` area
+  with an explicit size from `on_size_change`.
 - `logic.js`: everything that can run under `node --test`: discovery, sign-in, scripts, parsers,
   SQL for both engines, the statement splitter, the read-only check, the tree rows.
 - `mod.json`: `place: none` and a palette entry. `refresh.svg`.
@@ -74,6 +96,9 @@ structure or an SQL editor for the picked table or database.
 - zsh does not split unquoted variables; build argument lists in code, not in shell strings.
 - `herdr-app check` runs `init()`: every `docker` call goes through a `checking()` guard.
 - A virtual list refuses click handlers inside rows. Use one `on_item_click` on the list.
+- The diagram's scroll area needs an explicit width and height; with only `flex_1()` nothing shows.
+- Normalise y by the smallest y, not by min(0, …): the neighbour pull can move the whole stack down.
+- A mod folder linked with `ln -s` does not reload copies that are already open. Open a new tab.
 
 ## Done when
 
@@ -83,4 +108,6 @@ structure or an SQL editor for the picked table or database.
 - Structure shows columns, indexes and foreign keys, and a foreign key opens its target table.
 - `SELECT` runs and shows rows with a count and a time; `DELETE` is refused until
   **Allow changes** is on, and the server refuses a write in read-only mode too.
+- The diagram of a database with foreign keys shows boxes and orthogonal lines that start at the
+  foreign key row and end at the referenced row, with no overlapping boxes; Fit shows all of it.
 - `npm test` passes.

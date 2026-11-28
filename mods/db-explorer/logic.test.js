@@ -159,3 +159,15 @@ test("parseContainers takes the project of a network neighbour", () => {
   assert.equal(db.project, "storefront");
   assert.equal(db.kind, "guess");
 });
+
+test("diagramInput builds tables and links for both engines", async () => {
+  const { diagramInput } = await import("./logic.js");
+  const cols = 'tbl,sch,name,type,key\nusers,public,id,integer,PRI\nposts,public,id,integer,PRI\nposts,public,user_id,bigint,\nposts,public,made,timestamp without time zone,\n';
+  const fks = 'name,from_table,from_column,to_table,to_column,from_schema,to_schema\nfk1,posts,user_id,users,id,public,public\nfk2,posts,x,gone,id,public,public\n';
+  const d = diagramInput("pg", cols, fks);
+  assert.deepEqual(d.tables.map((t) => t.id), ["public.users", "public.posts"]);
+  assert.equal(d.links.length, 1);
+  assert.equal(d.tables[1].columns[1].fk, true);
+  assert.equal(d.tables[1].columns[2].type, "timestamp");
+  assert.equal(d.tables[0].label, "users");
+});

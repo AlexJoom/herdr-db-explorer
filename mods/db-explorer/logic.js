@@ -537,3 +537,46 @@ export function treeRows(connections, open, filter, showSystem) {
   }
   return rows;
 }
+
+// ---------------------------------------------------------------------------
+// Diagram data
+
+// Every column of every table in a database, for the diagram.
+export function allColumnsSql(engine, database) {
+  if (engine === "mysql") {
+    return `SELECT c.table_name AS tbl, '' AS sch, c.column_name AS name, c.column_type AS type, c.column_key AS \`key\`
+FROM information_schema.columns c JOIN information_schema.tables t
+  ON t.table_schema = c.table_schema AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE'
+WHERE c.table_schema = ${quoteLiteral(database)} ORDER BY c.table_name, c.ordinal_position`;
+  }
+  return `select c.relname as tbl, n.nspname as sch, a.attname as name, format_type(a.atttypid, a.atttypmod) as type,
+  case when exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)) then 'PRI' else '' end as key
+from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped
+  and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'
+order by 2, 1, a.attnum`;
+}
+
+export const tableId = (engine, schema, name) => (engine === "pg" ? `${schema}.${name}` : name);
+
+// Columns and foreign keys → the input of the diagram layout.
+export function diagramInput(engine, columnsText, fksText) {
+  const tables = new Map();
+  for (const [tbl, sch, name, type, key] of parseOutput(engine, columnsText).rows) {
+    const id = tableId(engine, sch, tbl);
+    if (!tables.has(id)) tables.set(id, { id, name: tbl, schema: sch || "", label: tableLabel(engine, { name: tbl, schema: sch }), columns: [] });
+    tables.get(id).columns.push({ name, type: shortType(type), key: key || "" });
+  }
+  const links = parseForeignKeys(engine, fksText)
+    .map((f) => ({ from: tableId(engine, f.fromSchema, f.fromTable), to: tableId(engine, f.toSchema, f.toTable), fromColumn: f.fromColumn, toColumn: f.toColumn, name: f.name }))
+    .filter((l) => tables.has(l.from) && tables.has(l.to));
+  for (const l of links) {
+    const col = tables.get(l.from).columns.find((c) => c.name === l.fromColumn);
+    if (col) col.fk = true;
+  }
+  return { tables: [...tables.values()], links };
+}
+
+export const shortType = (type) => String(type ?? "")
+  .replace(/^character varying/, "varchar").replace(/^timestamp(\(\d\))? without time zone/, "timestamp")
+  .replace(/^timestamp(\(\d\))? with time zone/, "timestamptz").replace(/ unsigned$/, " uns.").replace(/^double precision/, "double");

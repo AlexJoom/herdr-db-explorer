@@ -4,6 +4,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
 import { checking, exec, notify, props, settings, theme } from "herdr";
 import * as L from "./logic.js";
+import { Diagram } from "./diagram-view.js";
 
 const ROW_H = 26;
 const GRID_ROW_H = 24;
@@ -50,6 +51,8 @@ export default class DbExplorer extends View {
     this.sql = { grid: emptyGrid(), loading: false, error: null, info: "", allowWrites: false };
     this.loads = { data: 0, struct: 0, sql: 0 };
     this.typing = {};
+    this.diagram = new Diagram();
+    this.runner = runSql;
 
     this.filterInput = this.input("filter", "Filter tables", { change: (v) => { this.filter = v; } });
     this.filter = "";
@@ -189,7 +192,7 @@ export default class DbExplorer extends View {
           if (table) {
             this.openedFromProps = true;
             this.openTable({ connId: conn.id, db, table }, cx);
-            if (p.tab) this.tab = p.tab;
+            if (p.tab) this.showTab(p.tab, cx);
             if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }
           }
         }
@@ -213,7 +216,8 @@ export default class DbExplorer extends View {
       this.sql.error = null;
       this.sql.info = "";
     }
-    if (!table && this.tab !== "sql") this.tab = "sql";
+    if (!table && this.tab !== "sql" && this.tab !== "diagram") this.tab = "sql";
+    if (this.tab === "diagram") this.diagram.load(conn, db, runSql, cx);
     cx.notify();
   }
 
@@ -221,7 +225,7 @@ export default class DbExplorer extends View {
     const conn = this.conn(connId);
     if (!conn) return;
     this.selectContext(conn, db, table, cx);
-    if (this.tab === "sql") this.tab = "data";
+    if (this.tab === "sql" || this.tab === "diagram") this.tab = "data";
     this.searchInput.set_value("");
     this.data.search = "";
     this.loadStructure(cx);
@@ -343,6 +347,21 @@ export default class DbExplorer extends View {
     if (this.sqlKey) store.set(this.sqlKey, text);
     this.tab = "sql";
     this.editor.focus();
+    cx.notify();
+  }
+
+  showTab(id, cx) {
+    this.tab = id;
+    if (id === "diagram" && this.sel) this.diagram.load(this.conn(this.sel.connId), this.sel.db, runSql, cx);
+    cx.notify();
+  }
+
+  openFromDiagram(tb, cx) {
+    const ds = this.open[this.sel.connId]?.dbs?.[this.sel.db];
+    const table = ds?.tables?.find((x) => x.name === tb.name && (x.schema || "") === (tb.schema || "")) ?? { name: tb.name, schema: tb.schema, kind: "table", estRows: null, bytes: null };
+    const keep = this.tab;
+    this.openTable({ connId: this.sel.connId, db: this.sel.db, table }, cx);
+    if (keep === "diagram") this.tab = "diagram";
     cx.notify();
   }
 
@@ -534,14 +553,15 @@ export default class DbExplorer extends View {
       .border_b(2).border_color(this.tab === id ? t.accent : t.chrome)
       .text_color(!enabled ? t.dim : this.tab === id ? t.foreground : t.muted)
       .when(this.tab === id, (e) => e.font_semibold())
-      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.tab = id; cx.notify(); }))
+      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.showTab(id, cx)))
       .when(!enabled, (e) => e.tooltip("Pick a table first"))
       .child(label);
     const hasTable = Boolean(this.sel?.table);
     return h_flex().h(34).flex_none().px(6).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .child(tab("data", "Data", hasTable))
       .child(tab("structure", "Structure", hasTable))
-      .child(tab("sql", "SQL", true));
+      .child(tab("sql", "SQL", true))
+      .child(tab("diagram", "Diagram", true));
   }
 
   header(t) {
@@ -655,7 +675,8 @@ export default class DbExplorer extends View {
         .child(this.tabs(t))
         .child(this.tab === "data" && this.sel.table ? this.dataView(t)
           : this.tab === "structure" && this.sel.table ? this.structureView(t)
-            : this.sqlView(t));
+            : this.tab === "diagram" ? this.diagram.render(this, t)
+              : this.sqlView(t));
     return h_flex().id("dbx").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.handle)
