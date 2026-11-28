@@ -1,5 +1,10 @@
 # DB Explorer for Herdr
 
+> **Alpha.** It works on the databases it was tested with (MySQL 8.0 and 8.4, MariaDB 11,
+> PostgreSQL 17, in Docker and DDEV). Expect rough edges, and please report them.
+
+![DB Explorer: browse a table, run SQL, a refused DELETE, the database diagram](media/demo.gif)
+
 A database browser for the [Herdr](https://herdr.dev) app. It finds the MySQL, MariaDB and
 PostgreSQL databases in your Docker containers, and shows their tables, columns and rows next to
 your terminals and agents. You can also run SQL.
@@ -29,6 +34,9 @@ your terminals and agents. You can also run SQL.
   `default_transaction_read_only` for PostgreSQL), so a write cannot slip through.
   The switch goes off again when you pick another container.
 - **Starts stopped containers.** Expand a stopped container and click the line to start it.
+
+The animation uses fictional data. [media/demo.mp4](media/demo.mp4) is the same animation in
+1080p.
 
 ## Install
 

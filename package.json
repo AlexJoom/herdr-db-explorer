@@ -1,6 +1,10 @@
 {
+  "name": "herdr-db-explorer",
+  "version": "0.1.0-alpha.1",
   "private": true,
   "type": "module",
+  "description": "A database browser mod for the Herdr app: MySQL, MariaDB and PostgreSQL in Docker containers.",
+  "license": "MIT",
   "scripts": {
     "test": "node --test mods/db-explorer/*.test.js"
   }
