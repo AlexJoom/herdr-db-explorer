@@ -1,0 +1,161 @@
+// Run with: node --test mods/db-explorer/
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  authOf, cellText, columnWidths, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
+  isReadOnly, parseContainers, parseCsv, parseOutput, projectOf, rowsSql, splitStatements, statementAt, treeRows,
+} from "./logic.js";
+
+test("engineOf knows MySQL, MariaDB, Postgres and DDEV images", () => {
+  assert.equal(engineOf("mysql:8.0"), "mysql");
+  assert.equal(engineOf("mariadb:11"), "mysql");
+  assert.equal(engineOf("ddev/ddev-dbserver-mysql-8.4:v1.25.6-x-built"), "mysql");
+  assert.equal(engineOf("ddev/ddev-dbserver-postgres-16:v1"), "pg");
+  assert.equal(engineOf("postgres:17-alpine"), "pg");
+  assert.equal(engineOf("postgis/postgis:16-3.4"), "pg");
+  assert.equal(engineOf("nginx:1.25"), null);
+  assert.equal(engineOf("redis:7"), null);
+  assert.equal(engineOf("myapp-mysqlproxy"), null);
+});
+
+test("authOf names the password variable and never its value", () => {
+  assert.deepEqual(authOf("mysql", "mysql:8", { MYSQL_ROOT_PASSWORD: "s3cret", MYSQL_DATABASE: "app" }),
+    { user: "root", password: { env: "MYSQL_ROOT_PASSWORD" }, database: "app" });
+  assert.deepEqual(authOf("mysql", "mariadb:11", { MARIADB_ROOT_PASSWORD: "x" }).password, { env: "MARIADB_ROOT_PASSWORD" });
+  assert.deepEqual(authOf("mysql", "mysql:8", { MYSQL_RANDOM_ROOT_PASSWORD: "1", MYSQL_USER: "u", MYSQL_PASSWORD: "p" }),
+    { user: "u", password: { env: "MYSQL_PASSWORD" }, database: "" });
+  assert.deepEqual(authOf("mysql", "ddev/ddev-dbserver-mysql-8.0:v1", {}).password, { literal: "root" });
+  assert.deepEqual(authOf("pg", "postgres:17", { POSTGRES_HOST_AUTH_METHOD: "trust" }), { user: "postgres", password: null, database: "postgres" });
+  assert.deepEqual(authOf("pg", "postgres:16", { POSTGRES_USER: "app", POSTGRES_PASSWORD: "p" }).password, { env: "POSTGRES_PASSWORD" });
+});
+
+test("projectOf reads DDEV and Compose labels", () => {
+  assert.deepEqual(projectOf({ "com.ddev.site-name": "site", "com.ddev.approot": "/home/a/site" }), { project: "site", folder: "/home/a/site", kind: "ddev" });
+  assert.deepEqual(projectOf({ "com.docker.compose.project": "app", "com.docker.compose.project.working_dir": "/home/a/app/.ddev" }), { project: "app", folder: "/home/a/app", kind: "compose" });
+  assert.equal(projectOf(null).project, "");
+});
+
+test("parseContainers keeps database containers only", () => {
+  const json = JSON.stringify([
+    { Name: "/db", Config: { Image: "mysql:8", Env: ["MYSQL_ROOT_PASSWORD=x"], Labels: { "com.docker.compose.project": "app" } }, State: { Running: true, Status: "running" } },
+    { Name: "/web", Config: { Image: "nginx", Env: [], Labels: {} }, State: { Running: true } },
+  ]);
+  const list = parseContainers(json);
+  assert.equal(list.length, 1);
+  assert.equal(list[0].id, "db");
+  assert.equal(list[0].project, "app");
+  assert.equal(parseContainers("not json").length, 0);
+});
+
+test("dockerArgs passes SQL as an argument and keeps passwords out", () => {
+  const conn = { id: "db", engine: "mysql", auth: { user: "root", password: { env: "MYSQL_ROOT_PASSWORD" } } };
+  const args = dockerArgs(conn, "app", "SELECT 'a;b'");
+  assert.deepEqual(args.slice(0, 4), ["exec", "db", "sh", "-c"]);
+  assert.equal(args[7], "app");
+  assert.equal(args[8], "SELECT 'a;b'");
+  assert.match(args[4], /\$\{MYSQL_ROOT_PASSWORD:-\}/);
+  assert.match(args[4], /READ ONLY/);
+  assert.doesNotMatch(dockerArgs(conn, "app", "x", { readOnly: false })[4], /READ ONLY/);
+  assert.throws(() => dockerArgs({ ...conn, auth: { user: "r", password: { env: "X; rm -rf /" } } }, "", "x"));
+  const pg = dockerArgs({ id: "p", engine: "pg", auth: { user: "postgres", password: null } }, "db", "select 1");
+  assert.match(pg[4], /default_transaction_read_only=on/);
+});
+
+test("errorText finds the error line and skips notices", () => {
+  assert.equal(errorText("ERROR 1146 (42S02) at line 1: Table 'db.x' doesn't exist"), "Table 'db.x' doesn't exist");
+  assert.equal(errorText('ERROR:  relation "x" does not exist\nLINE 1: select * from x'), 'relation "x" does not exist');
+  assert.equal(errorText("NOTICE:  table does not exist, skipping"), null);
+  assert.equal(errorText("mysql: [Warning] Using a password"), null);
+  assert.equal(errorText("Error response from daemon: No such container: db"), "No such container: db");
+});
+
+test("parseOutput reads mysql -X with NULL and entities", () => {
+  const xml = `<?xml version="1.0"?>
+<resultset statement="x" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <row>
+	<field name="a">1 &lt; 2 &amp; &quot;q&quot;</field>
+	<field name="b" xsi:nil="true" />
+	<field name="c"></field>
+  </row>
+  <row>
+	<field name="a">line1
+line2</field>
+	<field name="b">x</field>
+	<field name="c">&#233;</field>
+  </row>
+</resultset>`;
+  const r = parseOutput("mysql", xml);
+  assert.deepEqual(r.header, ["a", "b", "c"]);
+  assert.deepEqual(r.rows[0], ['1 < 2 & "q"', null, ""]);
+  assert.deepEqual(r.rows[1], ["line1\nline2", "x", "é"]);
+  assert.deepEqual(parseOutput("mysql", "").rows, []);
+});
+
+test("parseOutput reads psql CSV with NULL mark", () => {
+  const r = parseOutput("pg", 'a,b\n1,<<NULL>>\n"x,y",""\n');
+  assert.deepEqual(r.header, ["a", "b"]);
+  assert.deepEqual(r.rows, [["1", null], ["x,y", ""]]);
+  assert.deepEqual(parseCsv('"a""b"'), [['a"b']]);
+});
+
+test("rowsSql quotes names, searches and orders by key", () => {
+  const cols = [{ name: "id", key: "PRI" }, { name: "na`me", key: "" }];
+  const my = rowsSql("mysql", { name: "t", schema: "" }, cols, "50%");
+  assert.match(my, /`na``me`/);
+  assert.match(my, /LIKE '%50\\\\%%'/);
+  assert.match(my, /ORDER BY t\.`id` LIMIT 200$/);
+  const pg = rowsSql("pg", { name: "t", schema: "s" }, cols, "");
+  assert.match(pg, /FROM "s"\."t" AS t/);
+  assert.doesNotMatch(pg, /WHERE/);
+});
+
+test("splitStatements respects quotes, comments and dollar quotes", () => {
+  assert.deepEqual(splitStatements("select 1; select ';' -- x;\n; /* ; */ select 2"), ["select 1", "select ';'", "select 2"]);
+  assert.deepEqual(splitStatements("do $$ begin; end $$; select 1"), ["do $$ begin; end $$", "select 1"]);
+  assert.deepEqual(splitStatements("select 'it''s; ok'"), ["select 'it''s; ok'"]);
+});
+
+test("isReadOnly accepts reads and refuses writes", () => {
+  assert.equal(isReadOnly("SELECT 1; show tables; (select 2)"), true);
+  assert.equal(isReadOnly("with x as (select 1) select * from x"), true);
+  assert.equal(isReadOnly("select 1; delete from t"), false);
+  assert.equal(isReadOnly("UPDATE t SET a = 1"), false);
+  assert.equal(isReadOnly("-- comment\nselect 1"), true);
+  assert.equal(firstWord("  (SELECT 1)"), "select");
+});
+
+test("statementAt picks the statement under the cursor", () => {
+  const sql = "select 1;\nselect 2;\nselect 3";
+  assert.equal(statementAt(sql, 0), "select 1");
+  assert.equal(statementAt(sql, 12), "select 2");
+  assert.equal(statementAt(sql, sql.length), "select 3");
+  assert.equal(statementAt("select ';'", 3), "select ';'");
+  assert.equal(statementAt("select 1;", 3), "select 1;");
+});
+
+test("display helpers", () => {
+  assert.equal(cellText("a\nb\tc"), "a b c");
+  assert.equal(cellText(null), null);
+  assert.equal(formatBytes(1500), "1.5 kB");
+  assert.equal(columnWidths(["id"], [["1"]])[0], 70);
+  assert.deepEqual(filterTables("pg", [{ name: "users", schema: "public" }, { name: "orders", schema: "shop" }], "shop").map((t) => t.name), ["orders"]);
+});
+
+test("treeRows groups by project and hides system databases", () => {
+  const conn = { id: "db", engine: "mysql", project: "app", folder: "/x" };
+  const open = { db: { expanded: true, databases: ["app", "mysql"], dbs: { app: { expanded: true, tables: [{ name: "users", schema: "" }] } } } };
+  const rows = treeRows([conn], open, "", false);
+  assert.deepEqual(rows.map((r) => r.kind), ["project", "conn", "db", "table"]);
+  assert.equal(treeRows([conn], open, "", true).filter((r) => r.kind === "db").length, 2);
+  assert.equal(treeRows([conn], open, "nomatch", false).filter((r) => r.kind === "table").length, 0);
+});
+
+test("parseContainers takes the project of a network neighbour", () => {
+  const json = JSON.stringify([
+    { Name: "/shop-app", Config: { Image: "shop-php", Env: [], Labels: {} }, Mounts: [{ Type: "bind", Source: "/home/a/Projects/storefront" }], NetworkSettings: { Networks: { "shop-net": {} } }, State: {} },
+    { Name: "/shop-db", Config: { Image: "mariadb:11", Env: [], Labels: {} }, Mounts: [], NetworkSettings: { Networks: { "shop-net": {} } }, State: { Running: true } },
+  ]);
+  const [db] = parseContainers(json);
+  assert.equal(db.project, "storefront");
+  assert.equal(db.kind, "guess");
+});

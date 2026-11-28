@@ -1,0 +1,539 @@
+// The rules of DB Explorer, with no app imports, so `node --test` can run them.
+//
+// Parts of this file are adapted from herdr-postgres by Thies Edeling
+// (https://github.com/tedeling/herdr-postgres, MIT License): the CSV parser,
+// the Postgres catalog queries, the row query with search, and the column widths.
+
+export const ROW_LIMIT = 200;
+export const RESULT_LIMIT = 1000;
+export const SHOWN_LIMIT = 500;
+export const CELL_LIMIT = 500;
+export const OUTPUT_LIMIT = 8_000_000;
+export const TIMEOUT_MS = 30_000;
+export const NULL_MARK = "<<NULL>>";
+const MIN_WIDTH = 70;
+const MAX_WIDTH = 360;
+
+// ---------------------------------------------------------------------------
+// Discovery of database containers
+
+const ENGINE_PATTERNS = [
+  [/ddev-dbserver-(mysql|mariadb)|(^|\/)(mysql|mariadb|percona)(:|$|-)/i, "mysql"],
+  [/ddev-dbserver-postgres|(^|\/)(postgres|postgis|timescaledb|pgvector)(:|$|-)|postgis\/postgis|timescale\//i, "pg"],
+];
+
+export function engineOf(image) {
+  for (const [pattern, engine] of ENGINE_PATTERNS) if (pattern.test(image ?? "")) return engine;
+  return null;
+}
+
+const envMap = (list) => Object.fromEntries((list ?? []).map((line) => {
+  const i = line.indexOf("=");
+  return i < 0 ? [line, ""] : [line.slice(0, i), line.slice(i + 1)];
+}));
+
+const isDdev = (image) => /ddev-dbserver/i.test(image ?? "");
+
+// How to sign in inside the container. Passwords stay in the container: the
+// command names the environment variable that holds the password, never its value.
+export function authOf(engine, image, env) {
+  if (engine === "mysql") {
+    if (isDdev(image)) return { user: "root", password: { literal: "root" }, database: "db" };
+    for (const name of ["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]) {
+      if (env[name]) return { user: "root", password: { env: name }, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "" };
+    }
+    if (env.MYSQL_ALLOW_EMPTY_PASSWORD || env.MARIADB_ALLOW_EMPTY_ROOT_PASSWORD) {
+      return { user: "root", password: null, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "" };
+    }
+    for (const [user, pass, db] of [["MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"], ["MARIADB_USER", "MARIADB_PASSWORD", "MARIADB_DATABASE"]]) {
+      if (env[user]) return { user: env[user], password: env[pass] ? { env: pass } : null, database: env[db] || "" };
+    }
+    return { user: "root", password: null, database: "" };
+  }
+  if (isDdev(image)) return { user: "db", password: { literal: "db" }, database: "db" };
+  const user = env.POSTGRES_USER || "postgres";
+  return { user, password: env.POSTGRES_PASSWORD ? { env: "POSTGRES_PASSWORD" } : null, database: env.POSTGRES_DB || user };
+}
+
+const HOME_PATTERN = /^\/home\/[^/]+|^\/Users\/[^/]+/;
+
+// The project of a container: DDEV first, then Docker Compose.
+export function projectOf(labels) {
+  const l = labels ?? {};
+  const site = l["com.ddev.site-name"];
+  if (site) return { project: site, folder: l["com.ddev.approot"] ?? "", kind: "ddev" };
+  const name = l["com.docker.compose.project"];
+  if (name) return { project: name, folder: (l["com.docker.compose.project.working_dir"] ?? "").replace(/\/\.ddev$/, ""), kind: "compose" };
+  return { project: "", folder: "", kind: "" };
+}
+
+export const shortFolder = (folder) => (folder ?? "").replace(HOME_PATTERN, "~");
+
+// A container with no labels: the folder it mounts from the home folder names the project.
+function guessFromMounts(c) {
+  const bind = (c?.Mounts ?? []).find((m) => m.Type === "bind" && HOME_PATTERN.test(m.Source ?? "") && !/\/\.[^/]+$/.test(m.Source));
+  if (!bind) return null;
+  return { project: bind.Source.split("/").at(-1), folder: bind.Source, kind: "guess" };
+}
+
+const privateNetworks = (c) => Object.keys(c?.NetworkSettings?.Networks ?? {}).filter((n) => !["bridge", "host", "none"].includes(n));
+
+// `docker inspect` output → connections, sorted by project then name.
+export function parseContainers(inspectJson) {
+  let list;
+  try { list = JSON.parse(inspectJson); } catch { return []; }
+  // Projects of every container, so a database container can take the project of its network neighbours.
+  const byNetwork = new Map();
+  for (const c of list ?? []) {
+    const p = projectOf(c?.Config?.Labels);
+    const known = p.project ? p : guessFromMounts(c);
+    if (known) for (const n of privateNetworks(c)) if (!byNetwork.has(n) || byNetwork.get(n).kind === "guess") byNetwork.set(n, known);
+  }
+  const out = [];
+  for (const c of list ?? []) {
+    const image = c?.Config?.Image ?? "";
+    const engine = engineOf(image);
+    if (!engine) continue;
+    const env = envMap(c.Config.Env);
+    out.push({
+      id: (c.Name ?? "").replace(/^\//, ""),
+      engine,
+      image,
+      running: Boolean(c.State?.Running),
+      state: c.State?.Status ?? "",
+      auth: authOf(engine, image, env),
+      ...projectOf(c.Config.Labels),
+    });
+    const conn = out.at(-1);
+    if (!conn.project) {
+      const n = privateNetworks(c).find((x) => byNetwork.has(x));
+      const guess = n ? byNetwork.get(n) : guessFromMounts(c);
+      if (guess) Object.assign(conn, guess, { kind: "guess" });
+    }
+  }
+  return out.sort((a, b) => (a.project || "~").localeCompare(b.project || "~") || a.id.localeCompare(b.id));
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+
+// The script runs inside the container with `sh -c`. User, database and SQL arrive
+// as positional arguments, so no value is ever parsed by a shell.
+function passwordLine(password, variable) {
+  if (!password) return `${variable}=""`;
+  if (password.env) {
+    if (!ENV_NAME.test(password.env)) throw new Error("Not a valid variable name.");
+    return `${variable}="\${${password.env}:-}"`;
+  }
+  return `${variable}="$4"`;
+}
+
+export function mysqlScript(auth, { readOnly, limitRows }) {
+  const flags = ["-X", "--default-character-set=utf8mb4", "--connect-timeout=5"];
+  const setup = [];
+  if (readOnly) setup.push("SET SESSION TRANSACTION READ ONLY;");
+  if (limitRows) setup.push(`SET SESSION sql_select_limit=${RESULT_LIMIT};`);
+  return [
+    'C=$(command -v mariadb || command -v mysql) || { echo "ERROR: No MySQL client in this container." >&2; exit 127; }',
+    passwordLine(auth.password, "P"),
+    `S="$3"`,
+    setup.length ? `S="${setup.join(" ")}
+$S"` : "",
+    `if [ -n "$2" ]; then D="-D$2"; else D=""; fi`,
+    `MYSQL_PWD="$P" "$C" -u"$1" $D ${flags.join(" ")} -e "$S" | head -c ${OUTPUT_LIMIT}`,
+  ].filter(Boolean).join("\n");
+}
+
+export function pgScript(auth, { readOnly }) {
+  const options = readOnly
+    ? `-c default_transaction_read_only=on -c statement_timeout=${TIMEOUT_MS}`
+    : `-c statement_timeout=${TIMEOUT_MS * 4}`;
+  return [
+    passwordLine(auth.password, "PGPASSWORD"),
+    `export PGPASSWORD PGOPTIONS='${options}' PGCONNECT_TIMEOUT=5 PGAPPNAME=herdr-db-explorer`,
+    `psql -X -w -q --csv -P null='${NULL_MARK}' -v ON_ERROR_STOP=1 -U "$1" -d "\${2:-$1}" -c "$3" | head -c ${OUTPUT_LIMIT}`,
+  ].join("\n");
+}
+
+// The full argument list for `docker`.
+export function dockerArgs(conn, database, sql, { readOnly = true, limitRows = false } = {}) {
+  const script = conn.engine === "mysql" ? mysqlScript(conn.auth, { readOnly, limitRows }) : pgScript(conn.auth, { readOnly });
+  const literal = conn.auth.password?.literal ?? "";
+  return ["exec", conn.id, "sh", "-c", script, "sh", conn.auth.user, database ?? "", sql, literal];
+}
+
+// Errors arrive on stderr; notices and warnings do not count.
+export function errorText(stderr) {
+  const lines = String(stderr ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const hit = lines.find((l) => /^ERROR\b|^psql: error:|^FATAL:|^error:|No such container|is not running/i.test(l));
+  if (!hit) return null;
+  if (/statement timeout|max_execution_time|maximum statement execution time/i.test(stderr)) return "The query stopped: it ran longer than the time limit.";
+  return hit
+    .replace(/^ERROR \d+ \(\w+\)( at line \d+)?:\s*/, "")
+    .replace(/^(psql: error: |ERROR:\s+|FATAL:\s+|Error response from daemon:\s*)/, "")
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// Output parsers
+
+export function parseCsv(text) {
+  const lines = [];
+  let line = [];
+  let field = "";
+  let quoted = false;
+  let pending = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { field += '"'; i++; }
+      else if (c === '"') quoted = false;
+      else field += c;
+    } else if (c === '"') { quoted = true; pending = true; }
+    else if (c === ",") { line.push(field); field = ""; pending = true; }
+    else if (c === "\n") { line.push(field); lines.push(line); line = []; field = ""; pending = false; }
+    else { field += c; pending = true; }
+  }
+  if (pending) { line.push(field); lines.push(line); }
+  return lines;
+}
+
+function parsePgOutput(text) {
+  const [header = [], ...rows] = parseCsv(text);
+  return { header, rows: rows.map((row) => row.map((v) => (v === NULL_MARK ? null : v))) };
+}
+
+const ENTITIES = { lt: "<", gt: ">", amp: "&", quot: '"', apos: "'" };
+const decode = (s) => s.replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (m, e) => {
+  if (e[0] === "#") return String.fromCodePoint(e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10));
+  return ENTITIES[e] ?? m;
+});
+
+// The `mysql -X` format. It may hold several result sets; the last one counts.
+// A cut-off document still gives the rows before the cut.
+function parseMysqlOutput(text) {
+  const sets = text.split(/<resultset\b/).slice(1);
+  const last = sets.at(-1) ?? "";
+  const header = [];
+  const rows = [];
+  const rowPattern = /<row>([\s\S]*?)<\/row>/g;
+  const fieldPattern = /<field name="([^"]*)"(\s+xsi:nil="true"\s*\/>|>([\s\S]*?)<\/field>)/g;
+  let m;
+  let first = true;
+  while ((m = rowPattern.exec(last))) {
+    const row = [];
+    let f;
+    fieldPattern.lastIndex = 0;
+    while ((f = fieldPattern.exec(m[1]))) {
+      if (first) header.push(decode(f[1]));
+      row.push(f[3] === undefined ? null : decode(f[3]));
+    }
+    first = false;
+    rows.push(row);
+  }
+  return { header, rows };
+}
+
+export const parseOutput = (engine, text) => (engine === "mysql" ? parseMysqlOutput(text) : parsePgOutput(text));
+
+// ---------------------------------------------------------------------------
+// SQL helpers
+
+export const quoteLiteral = (text) => `'${String(text).replace(/\\/g, "\\\\").replace(/'/g, "''")}'`;
+const pgLiteral = (text) => `'${String(text).replace(/'/g, "''")}'`;
+export const literal = (engine, text) => (engine === "mysql" ? quoteLiteral(text) : pgLiteral(text));
+export const ident = (engine, name) => (engine === "mysql" ? `\`${String(name).replace(/`/g, "``")}\`` : `"${String(name).replace(/"/g, '""')}"`);
+const likePattern = (term) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
+
+export const SYSTEM_DATABASES = {
+  mysql: new Set(["information_schema", "mysql", "performance_schema", "sys"]),
+  pg: new Set(["postgres"]),
+};
+
+export function databasesSql(engine) {
+  return engine === "mysql"
+    ? "SELECT schema_name AS name FROM information_schema.schemata ORDER BY schema_name"
+    : "select datname as name from pg_database where datallowconn and not datistemplate order by datname";
+}
+
+export function tablesSql(engine, database) {
+  if (engine === "mysql") {
+    return `SELECT table_name AS name, '' AS \`schema\`, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind,
+  table_rows AS est_rows, data_length + index_length AS bytes
+FROM information_schema.tables WHERE table_schema = ${quoteLiteral(database)} ORDER BY table_name`;
+  }
+  return `select c.relname as name, n.nspname as schema,
+  case c.relkind when 'v' then 'view' when 'm' then 'matview' when 'f' then 'foreign' else 'table' end as kind,
+  greatest(c.reltuples, 0)::bigint as est_rows, pg_total_relation_size(c.oid) as bytes
+from pg_class c join pg_namespace n on n.oid = c.relnamespace
+where c.relkind in ('r', 'p', 'v', 'm', 'f')
+  and n.nspname not in ('pg_catalog', 'information_schema')
+  and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'
+order by 2, 1`;
+}
+
+export const parseTables = (engine, text) => parseOutput(engine, text).rows.map(([name, schema, kind, rows, bytes]) => ({
+  name, schema: schema || "", kind, estRows: rows == null ? null : Number(rows), bytes: bytes == null ? null : Number(bytes),
+}));
+
+const pgRegclass = (schema, table) => pgLiteral(`"${schema.replace(/"/g, '""')}"."${table.replace(/"/g, '""')}"`);
+
+export function columnsSql(engine, database, table) {
+  if (engine === "mysql") {
+    return `SELECT column_name AS name, column_type AS type, is_nullable AS nullable, column_default AS dflt,
+  column_key AS \`key\`, extra, column_comment AS comment
+FROM information_schema.columns
+WHERE table_schema = ${quoteLiteral(database)} AND table_name = ${quoteLiteral(table.name)} ORDER BY ordinal_position`;
+  }
+  return `select a.attname as name, format_type(a.atttypid, a.atttypmod) as type,
+  case when a.attnotnull then 'NO' else 'YES' end as nullable,
+  pg_get_expr(d.adbin, d.adrelid) as dflt,
+  case when i.indisprimary is not null and a.attnum = any(i.indkey) then 'PRI' else '' end as key,
+  case when a.attidentity <> '' then 'identity' else '' end as extra,
+  col_description(a.attrelid, a.attnum) as comment
+from pg_attribute a
+left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum
+left join pg_index i on i.indrelid = a.attrelid and i.indisprimary
+where a.attrelid = to_regclass(${pgRegclass(table.schema, table.name)}) and a.attnum > 0 and not a.attisdropped
+order by a.attnum`;
+}
+
+export const parseColumns = (engine, text) => parseOutput(engine, text).rows.map(([name, type, nullable, dflt, key, extra, comment]) => ({
+  name, type, nullable: nullable === "YES", default: dflt, key: key || "", extra: extra || "", comment: comment || "",
+}));
+
+export function indexesSql(engine, database, table) {
+  if (engine === "mysql") {
+    return `SELECT index_name AS name, IF(non_unique = 0, 'unique', '') AS kind,
+  GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') AS columns
+FROM information_schema.statistics
+WHERE table_schema = ${quoteLiteral(database)} AND table_name = ${quoteLiteral(table.name)}
+GROUP BY index_name, non_unique ORDER BY index_name = 'PRIMARY' DESC, index_name`;
+  }
+  return `select ic.relname as name, case when x.indisunique then 'unique' else '' end as kind,
+  pg_get_indexdef(x.indexrelid) as columns
+from pg_index x join pg_class ic on ic.oid = x.indexrelid
+where x.indrelid = to_regclass(${pgRegclass(table.schema, table.name)})
+order by x.indisprimary desc, ic.relname`;
+}
+
+export const parseIndexes = (engine, text) => parseOutput(engine, text).rows.map(([name, kind, columns]) => ({
+  name, kind, columns: engine === "pg" ? columns.replace(/^.*? USING \w+ /, "") : columns,
+}));
+
+// Foreign keys of one table, or of the whole database (table = null), one row per column pair.
+export function foreignKeysSql(engine, database, table) {
+  if (engine === "mysql") {
+    const where = table ? ` AND table_name = ${quoteLiteral(table.name)}` : "";
+    return `SELECT constraint_name AS name, table_name AS from_table, column_name AS from_column,
+  referenced_table_name AS to_table, referenced_column_name AS to_column, '' AS from_schema, '' AS to_schema
+FROM information_schema.key_column_usage
+WHERE table_schema = ${quoteLiteral(database)} AND referenced_table_name IS NOT NULL${where}
+ORDER BY table_name, constraint_name, ordinal_position`;
+  }
+  const where = table ? ` and c.conrelid = to_regclass(${pgRegclass(table.schema, table.name)})` : "";
+  return `select c.conname as name, rf.relname as from_table, af.attname as from_column,
+  rt.relname as to_table, at.attname as to_column, nf.nspname as from_schema, nt.nspname as to_schema
+from pg_constraint c
+cross join lateral unnest(c.conkey, c.confkey) with ordinality as k(col, refcol, n)
+join pg_class rf on rf.oid = c.conrelid join pg_namespace nf on nf.oid = rf.relnamespace
+join pg_class rt on rt.oid = c.confrelid join pg_namespace nt on nt.oid = rt.relnamespace
+join pg_attribute af on af.attrelid = c.conrelid and af.attnum = k.col
+join pg_attribute at on at.attrelid = c.confrelid and at.attnum = k.refcol
+where c.contype = 'f'${where}
+order by 2, 1, k.n`;
+}
+
+export const parseForeignKeys = (engine, text) => parseOutput(engine, text).rows.map(([name, fromTable, fromColumn, toTable, toColumn, fromSchema, toSchema]) => ({
+  name, fromTable, fromColumn, toTable, toColumn, fromSchema: fromSchema || "", toSchema: toSchema || "",
+}));
+
+export function rowsSql(engine, table, columns, search) {
+  const q = (n) => ident(engine, n);
+  const from = engine === "mysql" ? q(table.name) : `${q(table.schema)}.${q(table.name)}`;
+  const text = (c) => (engine === "mysql" ? `CAST(t.${q(c.name)} AS CHAR)` : `t.${q(c.name)}::text`);
+  const select = columns.map((c) => `${engine === "mysql" ? "LEFT" : "left"}(${text(c)}, ${CELL_LIMIT}) AS ${q(c.name)}`).join(", ");
+  const parts = [`SELECT ${select || "*"} FROM ${from} AS t`];
+  const term = (search ?? "").trim();
+  if (term && columns.length) {
+    const pattern = literal(engine, likePattern(term));
+    const op = engine === "mysql" ? "LIKE" : "ilike";
+    parts.push(`WHERE ${columns.map((c) => `${text(c)} ${op} ${pattern}`).join(" OR ")}`);
+  }
+  const key = columns.filter((c) => c.key === "PRI");
+  if (key.length) parts.push(`ORDER BY ${key.map((c) => `t.${q(c.name)}`).join(", ")}`);
+  parts.push(`LIMIT ${ROW_LIMIT}`);
+  return parts.join(" ");
+}
+
+export function countSql(engine, table) {
+  const from = engine === "mysql" ? ident(engine, table.name) : `${ident(engine, table.schema)}.${ident(engine, table.name)}`;
+  return `SELECT COUNT(*) AS n FROM ${from}`;
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+// Splits SQL into statements. Quotes, comments and Postgres dollar quotes may hold semicolons.
+export function splitStatements(sql) {
+  const out = [];
+  let cur = "";
+  let i = 0;
+  const s = String(sql ?? "");
+  while (i < s.length) {
+    const c = s[i];
+    const two = s.slice(i, i + 2);
+    if (two === "--" || c === "#") {
+      const end = s.indexOf("\n", i);
+      i = end < 0 ? s.length : end;
+      continue;
+    }
+    if (two === "/*") {
+      const end = s.indexOf("*/", i + 2);
+      i = end < 0 ? s.length : end + 2;
+      cur += " ";
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      let j = i + 1;
+      while (j < s.length) {
+        if (s[j] === "\\" && c !== "`") { j += 2; continue; }
+        if (s[j] === c) { if (s[j + 1] === c) { j += 2; continue; } break; }
+        j++;
+      }
+      cur += s.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    const dollar = c === "$" ? s.slice(i).match(/^\$[A-Za-z_]*\$/) : null;
+    if (dollar) {
+      const end = s.indexOf(dollar[0], i + dollar[0].length);
+      const stop = end < 0 ? s.length : end + dollar[0].length;
+      cur += s.slice(i, stop);
+      i = stop;
+      continue;
+    }
+    if (c === ";") {
+      if (cur.trim()) out.push(cur.trim());
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += c;
+    i++;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+const READ_WORDS = new Set(["select", "show", "describe", "desc", "explain", "with", "values", "table", "help"]);
+
+export const firstWord = (statement) => (String(statement).match(/^[\s(]*([A-Za-z]+)/)?.[1] ?? "").toLowerCase();
+
+// Is every statement a read? The server enforces read-only mode too; this check only
+// gives a clear message before the query goes out.
+export const isReadOnly = (sql) => splitStatements(sql).every((st) => READ_WORDS.has(firstWord(st)));
+
+// The statement under the cursor (UTF-16 offset), or the whole text when there is one statement.
+export function statementAt(sql, offset) {
+  const s = String(sql ?? "");
+  const parts = [];
+  let start = 0;
+  // Reuse the splitter on growing prefixes would be slow; scan semicolons outside quotes instead.
+  const marks = [];
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    const two = s.slice(i, i + 2);
+    if (two === "--" || c === "#") { const e = s.indexOf("\n", i); i = e < 0 ? s.length : e; continue; }
+    if (two === "/*") { const e = s.indexOf("*/", i + 2); i = e < 0 ? s.length : e + 2; continue; }
+    if (c === "'" || c === '"' || c === "`") {
+      let j = i + 1;
+      while (j < s.length) { if (s[j] === "\\" && c !== "`") { j += 2; continue; } if (s[j] === c) { if (s[j + 1] === c) { j += 2; continue; } break; } j++; }
+      i = j + 1;
+      continue;
+    }
+    if (c === ";") marks.push(i);
+    i++;
+  }
+  for (const m of marks) { parts.push([start, m]); start = m + 1; }
+  parts.push([start, s.length]);
+  const nonEmpty = parts.filter(([a, b]) => s.slice(a, b).trim());
+  if (nonEmpty.length <= 1) return s.trim();
+  const hit = nonEmpty.find(([a, b]) => offset >= a && offset <= b + 1) ?? nonEmpty.at(-1);
+  return s.slice(hit[0], hit[1]).trim();
+}
+
+// ---------------------------------------------------------------------------
+// Display
+
+export const cellText = (value) => (value === null || value === undefined ? null : String(value).replace(/[\r\n\t]+/g, " "));
+
+export function columnWidths(header, rows) {
+  return header.map((name, i) => {
+    let longest = String(name).length;
+    for (let r = 0; r < Math.min(rows.length, 200); r++) longest = Math.max(longest, Math.min(60, rows[r][i]?.length ?? 4));
+    return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, longest * 7 + 22));
+  });
+}
+
+export function formatBytes(n) {
+  if (n == null || Number.isNaN(n)) return "";
+  if (n < 1000) return `${n} B`;
+  const units = ["kB", "MB", "GB", "TB"];
+  let v = n;
+  let u = -1;
+  while (v >= 1000 && u < units.length - 1) { v /= 1000; u++; }
+  return `${v.toFixed(v < 10 ? 1 : 0)} ${units[u]}`;
+}
+
+export function formatCount(n) {
+  if (n == null || Number.isNaN(n)) return "";
+  if (n < 1000) return String(n);
+  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
+  return `${(n / 1_000_000).toFixed(1)}M`;
+}
+
+export const tableLabel = (engine, t) => (engine === "pg" && t.schema && t.schema !== "public" ? `${t.schema}.${t.name}` : t.name);
+
+export function filterTables(engine, tables, query) {
+  const words = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return tables;
+  return tables.filter((t) => { const s = tableLabel(engine, t).toLowerCase(); return words.every((w) => s.includes(w)); });
+}
+
+// The sidebar as flat rows of one height: projects, connections, databases, tables.
+export function treeRows(connections, open, filter, showSystem) {
+  const rows = [];
+  const filtering = String(filter ?? "").trim() !== "";
+  let lastProject = null;
+  for (const conn of connections) {
+    const project = conn.project || "Other containers";
+    if (project !== lastProject) {
+      rows.push({ kind: "project", key: `p/${project}`, project, folder: conn.folder });
+      lastProject = project;
+    }
+    const cs = open[conn.id];
+    const expanded = Boolean(cs?.expanded);
+    rows.push({ kind: "conn", key: `c/${conn.id}`, conn, expanded });
+    if (!expanded) continue;
+    if (cs.loading && !cs.databases) rows.push({ kind: "note", key: `cn/${conn.id}`, depth: 1, text: "Loading databases…" });
+    if (cs.error) rows.push({ kind: "note", key: `ce/${conn.id}`, depth: 1, text: cs.error, tone: "error" });
+    const system = SYSTEM_DATABASES[conn.engine];
+    const dbs = (cs.databases ?? []).filter((d) => showSystem || !system.has(d) || cs.dbs?.[d]?.expanded);
+    for (const db of dbs) {
+      const ds = cs.dbs?.[db];
+      const dbOpen = Boolean(ds?.expanded) || (filtering && ds?.tables);
+      const tables = ds?.tables ? filterTables(conn.engine, ds.tables, filter) : null;
+      if (filtering && ds?.tables && !tables.length) continue;
+      rows.push({ kind: "db", key: `d/${conn.id}/${db}`, conn, db, expanded: dbOpen, count: tables ? tables.length : null, system: system.has(db) });
+      if (!dbOpen) continue;
+      if (ds?.loading && !ds.tables) rows.push({ kind: "note", key: `dn/${conn.id}/${db}`, depth: 2, text: "Loading tables…" });
+      if (ds?.error) rows.push({ kind: "note", key: `de/${conn.id}/${db}`, depth: 2, text: ds.error, tone: "error" });
+      for (const t of tables ?? []) rows.push({ kind: "table", key: `t/${conn.id}/${db}/${t.schema}/${t.name}`, conn, db, table: t });
+    }
+  }
+  return rows;
+}

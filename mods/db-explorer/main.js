@@ -1,0 +1,666 @@
+// DB Explorer: browse and query the MySQL, MariaDB and Postgres databases in your Docker containers.
+// The sidebar layout and the table grid follow herdr-postgres by Thies Edeling (MIT).
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
+import { checking, exec, notify, props, settings, theme } from "herdr";
+import * as L from "./logic.js";
+
+const ROW_H = 26;
+const GRID_ROW_H = 24;
+const SIDEBAR_W = 300;
+const INSPECTOR_W = 340;
+const STARTER_SQL = "-- Ctrl+Enter runs the statement under the cursor.\n-- Read-only until you switch on \"Allow changes\".\n";
+
+const messageOf = (e) => String(e?.message ?? e);
+const store = {
+  get(key, fallback) { try { const v = localStorage.getItem(key); return v === null ? fallback : JSON.parse(v); } catch { return fallback; } },
+  set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* storage is a convenience */ } },
+};
+
+async function docker(args, timeout = 60000) {
+  if (checking()) throw new Error("The app is checking this mod. It runs no command.");
+  const r = await exec("docker", args, { timeout }).catch((e) => { throw new Error(`Could not run docker: ${messageOf(e)}`); });
+  return r;
+}
+
+async function runSql(conn, database, sql, options) {
+  const r = await docker(L.dockerArgs(conn, database, sql, options));
+  const err = L.errorText(r.stderr);
+  if (err) throw new Error(err);
+  if (r.code !== 0 && !r.stdout) throw new Error(r.stderr.trim() || `The command stopped with code ${r.code}.`);
+  return r.stdout;
+}
+
+const emptyGrid = () => ({ header: [], rows: [], widths: [], selected: null });
+const makeGrid = (header, rows) => ({ header, rows, widths: L.columnWidths(header, rows), selected: null });
+
+export default class DbExplorer extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.conns = [];
+    this.connsError = null;
+    this.discovering = false;
+    this.open = {};
+    this.listIndex = new Map();
+    this.showSystem = store.get("showSystem", false);
+    this.sel = null;
+    this.tab = "data";
+    this.data = { grid: emptyGrid(), loading: false, error: null, search: "" };
+    this.struct = { columns: [], indexes: [], fks: [], loading: false, error: null };
+    this.sql = { grid: emptyGrid(), loading: false, error: null, info: "", allowWrites: false };
+    this.loads = { data: 0, struct: 0, sql: 0 };
+    this.typing = {};
+
+    this.filterInput = this.input("filter", "Filter tables", { change: (v) => { this.filter = v; } });
+    this.filter = "";
+    this.searchInput = this.input("search", "Search all rows, press Enter", { submit: (v, cx) => { this.data.search = v.trim(); this.loadRows(cx); } });
+
+    const t = theme();
+    this.editor = EditorState.new({
+      language: "sql",
+      value: STARTER_SQL,
+      font_family: settings().font_family ?? undefined,
+      line_numbers: true,
+      folding: false,
+      tab_size: 2,
+      syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, number: t.ansi3, function: t.ansi4, operator: t.muted, punctuation: t.muted, type: t.ansi6, constant: t.ansi3, boolean: t.ansi3 },
+    });
+    this.editor.on("change", () => { if (this.sqlKey) store.set(this.sqlKey, this.editor.value()); });
+    this.editor.on("submit", (_e, cx) => this.runQuery(cx));
+    this.editor.on("focus", (_e, cx) => { this.typing.editor = true; cx.notify(); });
+    this.editor.on("blur", (_e, cx) => { this.typing.editor = false; cx.notify(); });
+
+    this.discover(cx);
+  }
+
+  input(name, placeholder, { change, submit }) {
+    const state = InputState.new({ placeholder });
+    if (change) state.on("change", (_e, cx) => { change(state.value(), cx); cx.notify(); });
+    if (submit) state.on("submit", (_e, cx) => submit(state.value(), cx));
+    state.on("focus", (_e, cx) => { this.typing[name] = true; cx.notify(); });
+    state.on("blur", (_e, cx) => { this.typing[name] = false; cx.notify(); });
+    return state;
+  }
+
+  // ---------------------------------------------------------------- loading
+
+  discover(cx) {
+    this.discovering = true;
+    cx.spawn(async (cx) => {
+      try {
+        const ids = (await docker(["ps", "-aq"], 20000)).stdout.split(/\s+/).filter(Boolean);
+        const inspect = ids.length ? (await docker(["inspect", ...ids], 20000)).stdout : "[]";
+        this.conns = L.parseContainers(inspect);
+        this.connsError = this.conns.length ? null : "No MySQL, MariaDB or Postgres containers found.";
+        const wanted = props()?.container;
+        const first = this.conns.find((c) => c.id === wanted) ?? (this.conns.filter((c) => c.running).length === 1 ? this.conns.find((c) => c.running) : null);
+        if (first && !this.open[first.id]) this.toggleConn(first, cx);
+      } catch (e) {
+        this.connsError = messageOf(e);
+      }
+      this.discovering = false;
+      cx.notify();
+    });
+  }
+
+  refresh(cx) {
+    this.discover(cx);
+    for (const conn of this.conns) {
+      const cs = this.open[conn.id];
+      if (!cs?.expanded) continue;
+      this.loadDatabases(conn, cx);
+      for (const [db, ds] of Object.entries(cs.dbs ?? {})) if (ds.tables) this.loadTables(conn, db, cx);
+    }
+    if (this.sel?.table) this.openTable(this.sel, cx);
+    cx.notify();
+  }
+
+  conn(id) { return this.conns.find((c) => c.id === id); }
+
+  toggleConn(conn, cx) {
+    const cs = this.open[conn.id];
+    if (cs) { cs.expanded = !cs.expanded; cx.notify(); return; }
+    this.open[conn.id] = { expanded: true, dbs: {} };
+    if (conn.running) this.loadDatabases(conn, cx);
+    cx.notify();
+  }
+
+  loadDatabases(conn, cx) {
+    const cs = this.open[conn.id];
+    cs.loading = true;
+    cs.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        const out = await runSql(conn, conn.auth.database, L.databasesSql(conn.engine));
+        cs.databases = L.parseOutput(conn.engine, out).rows.map((r) => r[0]);
+        const db = props()?.database ?? conn.auth.database;
+        if (db && cs.databases.includes(db) && !cs.dbs[db]) this.toggleDb(conn, db, cx);
+      } catch (e) {
+        cs.error = messageOf(e);
+      }
+      cs.loading = false;
+      cx.notify();
+    });
+  }
+
+  startContainer(conn, cx) {
+    const cs = this.open[conn.id];
+    cs.loading = true;
+    cs.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const r = await docker(["start", conn.id], 60000);
+        if (r.code !== 0) throw new Error(L.errorText(r.stderr) ?? r.stderr.trim());
+        conn.running = true;
+        conn.state = "running";
+        // A database server needs a moment after the container starts.
+        for (let i = 0; i < 15; i++) {
+          try { await runSql(conn, conn.auth.database, "SELECT 1"); break; } catch { await cx.sleep(1000); }
+        }
+        this.loadDatabases(conn, cx);
+      } catch (e) {
+        cs.error = messageOf(e);
+        cs.loading = false;
+      }
+      cx.notify();
+    });
+  }
+
+  toggleDb(conn, db, cx) {
+    const cs = this.open[conn.id];
+    const ds = cs.dbs[db];
+    this.selectContext(conn, db, null, cx);
+    if (ds) { ds.expanded = !ds.expanded; cx.notify(); return; }
+    cs.dbs[db] = { expanded: true };
+    this.loadTables(conn, db, cx);
+  }
+
+  loadTables(conn, db, cx) {
+    const ds = this.open[conn.id].dbs[db];
+    ds.loading = true;
+    ds.error = null;
+    cx.spawn(async (cx) => {
+      try {
+        ds.tables = L.parseTables(conn.engine, await runSql(conn, db, L.tablesSql(conn.engine, db)));
+        const p = props();
+        if (p?.table && p.container === conn.id && (p.database ?? conn.auth.database) === db && !this.openedFromProps) {
+          const table = ds.tables.find((x) => x.name === p.table);
+          if (table) {
+            this.openedFromProps = true;
+            this.openTable({ connId: conn.id, db, table }, cx);
+            if (p.tab) this.tab = p.tab;
+            if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }
+          }
+        }
+      } catch (e) {
+        ds.error = messageOf(e);
+      }
+      ds.loading = false;
+      cx.notify();
+    });
+  }
+
+  selectContext(conn, db, table, cx) {
+    const changedConn = this.sel?.connId !== conn.id;
+    this.sel = { connId: conn.id, db, table };
+    if (changedConn) this.sql.allowWrites = false;
+    const key = `sql:${conn.id}/${db}`;
+    if (key !== this.sqlKey) {
+      this.sqlKey = key;
+      this.editor.set_value(store.get(key, STARTER_SQL));
+      this.sql.grid = emptyGrid();
+      this.sql.error = null;
+      this.sql.info = "";
+    }
+    if (!table && this.tab !== "sql") this.tab = "sql";
+    cx.notify();
+  }
+
+  openTable({ connId, db, table }, cx) {
+    const conn = this.conn(connId);
+    if (!conn) return;
+    this.selectContext(conn, db, table, cx);
+    if (this.tab === "sql") this.tab = "data";
+    this.searchInput.set_value("");
+    this.data.search = "";
+    this.loadStructure(cx);
+  }
+
+  loadStructure(cx) {
+    const { connId, db, table } = this.sel;
+    const conn = this.conn(connId);
+    const load = ++this.loads.struct;
+    Object.assign(this.struct, { loading: true, error: null });
+    this.data.grid = emptyGrid();
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const [cols, idx, fks] = await Promise.all([
+          runSql(conn, db, L.columnsSql(conn.engine, db, table)),
+          runSql(conn, db, L.indexesSql(conn.engine, db, table)),
+          runSql(conn, db, L.foreignKeysSql(conn.engine, db, table)),
+        ]);
+        if (load !== this.loads.struct) return;
+        this.struct.columns = L.parseColumns(conn.engine, cols);
+        this.struct.indexes = L.parseIndexes(conn.engine, idx);
+        this.struct.fks = L.parseForeignKeys(conn.engine, fks);
+        this.loadRows(cx);
+      } catch (e) {
+        if (load !== this.loads.struct) return;
+        this.struct.error = messageOf(e);
+        this.struct.columns = [];
+      }
+      this.struct.loading = false;
+      cx.notify();
+    });
+  }
+
+  loadRows(cx) {
+    if (!this.sel?.table) return;
+    const { connId, db, table } = this.sel;
+    const conn = this.conn(connId);
+    const load = ++this.loads.data;
+    Object.assign(this.data, { loading: true, error: null });
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const out = await runSql(conn, db, L.rowsSql(conn.engine, table, this.struct.columns, this.data.search));
+        if (load !== this.loads.data) return;
+        const r = L.parseOutput(conn.engine, out);
+        this.data.grid = makeGrid(r.header.length ? r.header : this.struct.columns.map((c) => c.name), r.rows);
+      } catch (e) {
+        if (load !== this.loads.data) return;
+        this.data.error = messageOf(e);
+        this.data.grid = makeGrid(this.struct.columns.map((c) => c.name), []);
+      }
+      this.data.loading = false;
+      cx.notify();
+    });
+  }
+
+  runQuery(cx) {
+    if (!this.sel || this.sql.loading) return;
+    const conn = this.conn(this.sel.connId);
+    const text = this.editor.value();
+    const range = this.editor.selected_range();
+    const picked = range && range.end > range.start ? text.slice(range.start, range.end).trim() : L.statementAt(text, range?.start ?? text.length);
+    const statement = picked.replace(/;\s*$/, "");
+    if (!statement.trim() || !L.splitStatements(statement).length) { this.sql.error = "Write a statement first."; cx.notify(); return; }
+    const reads = L.isReadOnly(statement);
+    if (!reads && !this.sql.allowWrites) {
+      this.sql.error = "This statement can change the database. Switch on \"Allow changes\" to run it.";
+      this.sql.grid = emptyGrid();
+      this.sql.info = "";
+      cx.notify();
+      return;
+    }
+    let sql = statement;
+    if (!reads && conn.engine === "mysql") sql = `${statement};\nSELECT ROW_COUNT() AS affected_rows`;
+    const load = ++this.loads.sql;
+    Object.assign(this.sql, { loading: true, error: null, info: "" });
+    cx.notify();
+    const started = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const out = await runSql(conn, this.sel.db, sql, { readOnly: !this.sql.allowWrites, limitRows: reads });
+        if (load !== this.loads.sql) return;
+        const ms = Date.now() - started;
+        const r = L.parseOutput(conn.engine, out);
+        const tag = !r.rows.length && r.header.length === 1 && /^[A-Z][A-Z ]*\d*( \d+)*$/.test(r.header[0]);
+        if (tag || (!r.header.length && !r.rows.length)) {
+          this.sql.grid = emptyGrid();
+          this.sql.info = `${tag ? r.header[0] : reads ? "No rows" : "Done"} · ${ms} ms`;
+        } else {
+          const shown = r.rows.slice(0, L.RESULT_LIMIT);
+          this.sql.grid = makeGrid(r.header, shown);
+          const capped = reads && r.rows.length >= L.RESULT_LIMIT ? ` (limit ${L.RESULT_LIMIT})` : "";
+          this.sql.info = `${r.rows.length} row${r.rows.length === 1 ? "" : "s"}${capped} · ${ms} ms`;
+        }
+        if (!reads) this.refreshTablesQuietly(conn, cx);
+      } catch (e) {
+        if (load !== this.loads.sql) return;
+        this.sql.error = messageOf(e);
+        this.sql.grid = emptyGrid();
+      }
+      this.sql.loading = false;
+      cx.notify();
+    });
+  }
+
+  refreshTablesQuietly(conn, cx) {
+    const ds = this.open[conn.id]?.dbs?.[this.sel.db];
+    if (ds?.tables) this.loadTables(conn, this.sel.db, cx);
+  }
+
+  queryTable(cx) {
+    const conn = this.conn(this.sel.connId);
+    const t = this.sel.table;
+    const name = conn.engine === "mysql" ? L.ident("mysql", t.name) : `${L.ident("pg", t.schema)}.${L.ident("pg", t.name)}`;
+    const text = `${this.editor.value().replace(/\s*$/, "")}\n\nSELECT * FROM ${name} LIMIT 100;\n`;
+    this.editor.set_value(text);
+    this.editor.set_selected_range({ start: text.length - 2, end: text.length - 2 });
+    if (this.sqlKey) store.set(this.sqlKey, text);
+    this.tab = "sql";
+    this.editor.focus();
+    cx.notify();
+  }
+
+  // ---------------------------------------------------------------- events
+
+  onKey(e, cx) {
+    const k = e.keystroke;
+    if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
+    if (e.key === "escape") {
+      const grid = this.activeGrid();
+      if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
+    }
+  }
+
+  activeGrid() { return this.tab === "data" ? this.data.grid : this.tab === "sql" ? this.sql.grid : null; }
+
+  clickTree(key, cx) {
+    const row = this.listIndex.get(key);
+    if (!row) return;
+    if (row.kind === "conn") this.toggleConn(row.conn, cx);
+    else if (row.kind === "db") this.toggleDb(row.conn, row.db, cx);
+    else if (row.kind === "table") this.openTable({ connId: row.conn.id, db: row.db, table: row.table }, cx);
+    else if (row.kind === "start") this.startContainer(row.conn, cx);
+  }
+
+  copy(text, cx) {
+    cx.write_to_clipboard(text ?? "NULL");
+    notify({ title: "Copied", level: "success", timeout: 1000 });
+  }
+
+  // ---------------------------------------------------------------- view parts
+
+  inputBox(id, state, t, width) {
+    const focused = this.typing[id];
+    const box = div().id(`dbx-${id}`).h(28).px(8).flex().items_center().rounded(6).border_1().border_color(focused ? t.accent : t.border).bg(t.background).cursor_text()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(Input.new(state).h_full().w_full().text_size(12).text_color(t.foreground));
+    return width ? box.w(width).flex_none() : box.flex_1().min_w(0);
+  }
+
+  iconButton(id, label, tooltip, t, onClick, { active = false, danger = false } = {}) {
+    return div().id(id).h(26).px(10).flex_none().flex().items_center().justify_center().rounded(6).text_size(12)
+      .border_1().border_color(active ? (danger ? t.ansi1 : t.accent) : t.border)
+      .bg(active ? (danger ? t.ansi1 : t.accent) : t.background)
+      .text_color(active ? t.accent_foreground : t.foreground)
+      .cursor_pointer().hover((s) => s.bg(active ? (danger ? t.ansi1 : t.accent) : t.hover))
+      .tooltip(tooltip).on_click((_e, cx) => onClick(cx)).child(label);
+  }
+
+  engineBadge(conn, t) {
+    const label = conn.engine === "pg" ? "pg" : /maria/i.test(conn.image) ? "maria" : "mysql";
+    return div().flex_none().px(5).rounded(3).text_size(9).border_1().border_color(t.border).text_color(t.muted).child(label);
+  }
+
+  treeRow(row, t) {
+    const base = h_flex().id(row.key).w_full().h(ROW_H).flex_none().pr(8).gap(6).items_center().rounded(5).text_size(12);
+    const chevron = (open) => div().w(10).flex_none().text_size(10).text_color(t.dim).child(open ? "▾" : "▸");
+    const sel = this.sel;
+    if (row.kind === "project") {
+      return base.pl(8).pt(4).child(div().flex_none().text_size(10).font_semibold().text_color(t.dim).child(row.project.toUpperCase()))
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(L.shortFolder(row.folder)));
+    }
+    if (row.kind === "note" || row.kind === "start") {
+      const color = row.kind === "start" ? t.accent : row.tone === "error" ? t.ansi1 : t.dim;
+      return base.pl(14 + row.depth * 14).text_size(11).text_color(color).tooltip(row.text)
+        .when(row.kind === "start", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .child(div().min_w(0).truncate().child(row.text));
+    }
+    if (row.kind === "conn") {
+      const c = row.conn;
+      return base.pl(8).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(sel?.connId === c.id && !sel?.db, (e) => e.bg(t.selected))
+        .child(chevron(row.expanded))
+        .child(div().w(7).h(7).flex_none().rounded(4).bg(c.running ? t.done : t.dim))
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(c.running ? t.foreground : t.muted).child(c.id))
+        .child(this.engineBadge(c, t));
+    }
+    if (row.kind === "db") {
+      const active = sel?.connId === row.conn.id && sel?.db === row.db && !sel?.table;
+      return base.pl(22).cursor_pointer().hover((s) => s.bg(t.hover)).when(active, (e) => e.bg(t.selected))
+        .child(chevron(row.expanded))
+        .child(div().flex_1().min_w(0).truncate().text_color(row.system ? t.muted : t.foreground).child(row.db))
+        .when(row.count !== null, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(String(row.count))));
+    }
+    const tb = row.table;
+    const active = sel?.connId === row.conn.id && sel?.db === row.db && sel?.table?.name === tb.name && sel?.table?.schema === tb.schema;
+    return base.pl(44).cursor_pointer().hover((s) => s.bg(t.hover)).when(active, (e) => e.bg(t.selected))
+      .child(div().flex_1().min_w(0).truncate().child(L.tableLabel(row.conn.engine, tb)))
+      .when(tb.kind !== "table", (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child(tb.kind)))
+      .when(tb.estRows !== null && tb.kind === "table", (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatCount(tb.estRows))));
+  }
+
+  sidebar(t, spinning) {
+    const rows = L.treeRows(this.conns, this.open, this.filter, this.showSystem);
+    // A stopped container gets a row that starts it.
+    const withStart = [];
+    for (const row of rows) {
+      withStart.push(row);
+      if (row.kind === "conn" && row.expanded && !row.conn.running) {
+        const cs = this.open[row.conn.id];
+        withStart.push(cs?.loading
+          ? { kind: "note", key: `s/${row.conn.id}`, depth: 1, text: "Starting…" }
+          : { kind: "start", key: `s/${row.conn.id}`, depth: 1, text: `Stopped. Click to start it (docker start).`, conn: row.conn });
+      }
+    }
+    this.listIndex = new Map(withStart.map((r) => [r.key, r]));
+    const icon = svg("mods/db-explorer/refresh.svg").size(14).flex_none().text_color(t.muted);
+    return v_flex().w(SIDEBAR_W).flex_none().h_full().min_h(0).bg(t.chrome).border_r(1).border_color(t.border)
+      .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().child("DB Explorer"))
+        .child(div().text_size(11).text_color(t.dim).child(`${this.conns.filter((c) => c.running).length}/${this.conns.length} running`))
+        .child(div().flex_1())
+        .child(div().id("dbx-system").h(22).px(6).flex().items_center().rounded(5).text_size(10).cursor_pointer()
+          .text_color(this.showSystem ? t.foreground : t.dim).hover((s) => s.bg(t.hover))
+          .tooltip(this.showSystem ? "Hide system databases" : "Show system databases")
+          .on_click((_e, cx) => { this.showSystem = !this.showSystem; store.set("showSystem", this.showSystem); cx.notify(); })
+          .child("sys"))
+        .child(div().id("dbx-refresh").w(24).h(24).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).tooltip("Load again").on_click((_e, cx) => this.refresh(cx))
+          .child(spinning ? icon.spin(900) : icon)))
+      .child(h_flex().flex_none().px(8).py(6).border_b(1).border_color(t.border).child(this.inputBox("filter", this.filterInput, t)))
+      .when(Boolean(this.connsError), (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.ansi1).child(this.connsError)))
+      .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers…")))
+      .child(div().flex_1().min_h(0).relative().px(6).py(4)
+        .child(v_virtual_list("dbx-tree", withStart.length, ROW_H, (i) => withStart[i]?.key ?? String(i),
+          (range) => withStart.slice(range.start, range.end).map((row) => this.treeRow(row, t))).size_full()
+          .on_item_click((key, cx) => this.clickTree(key, cx)))
+        .child(Scrollbar.vertical("dbx-tree").absolute().inset_0()));
+  }
+
+  grid(id, grid, t, emptyText) {
+    const mono = settings().font_family ?? "JetBrains Mono";
+    if (!grid.header.length) return v_flex().flex_1().min_h(0).items_center().justify_center().text_color(t.dim).text_size(12).child(emptyText);
+    const total = grid.widths.reduce((a, b) => a + b, 0) + 48;
+    const rows = grid.rows;
+    const table = div().id(`${id}-x`).flex_1().min_w(0).h_full().min_h(0).overflow_x_scrollbar().font_family(mono).text_size(11)
+      .child(v_flex().min_w(total).h_full().min_h(0)
+        .child(h_flex().h(26).flex_none().bg(t.raised).border_b(1).border_color(t.border)
+          .child(div().w(48).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child("#"))
+          .children(grid.header.map((name, i) => div().w(grid.widths[i]).flex_none().h_full().flex().items_center().px(8)
+            .font_semibold().text_color(t.muted).child(div().truncate().child(name)))))
+        .child(div().flex_1().min_h(0).relative()
+          .child(v_virtual_list(`${id}-rows`, rows.length, GRID_ROW_H, (i) => `${id}-${i}`, (range) => {
+            const out = [];
+            for (let r = range.start; r < range.end; r++) {
+              const row = rows[r];
+              const picked = grid.selected === r;
+              out.push(h_flex().id(`${id}-${r}`).h(GRID_ROW_H).flex_none().border_b(1).border_color(t.border).cursor_pointer()
+                .bg(picked ? t.selected : r % 2 ? t.surface : t.background).hover((s) => s.bg(picked ? t.selected : t.hover))
+                .child(div().w(48).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child(String(r + 1)))
+                .children(row.map((value, i) => {
+                  const text = L.cellText(value);
+                  return div().w(grid.widths[i] ?? 100).flex_none().h_full().flex().items_center().px(8)
+                    .child(div().truncate().text_color(text === null ? t.dim : t.foreground).child(text ?? "NULL"));
+                })));
+            }
+            return out;
+          }).size_full().on_item_click((key, cx) => {
+            const r = Number(key.slice(id.length + 1));
+            grid.selected = grid.selected === r ? null : r;
+            cx.notify();
+          }))
+          .child(Scrollbar.vertical(`${id}-rows`).absolute().inset_0())));
+    return h_flex().flex_1().min_h(0).min_w(0).child(table).when(grid.selected !== null && rows[grid.selected], (e) => e.child(this.inspector(grid, t)));
+  }
+
+  inspector(grid, t) {
+    const row = grid.rows[grid.selected];
+    return v_flex().id("dbx-inspector").w(INSPECTOR_W).flex_none().h_full().min_h(0).border_l(1).border_color(t.border).bg(t.surface)
+      .child(h_flex().h(32).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().font_semibold().text_size(12).child(`Row ${grid.selected + 1}`))
+        .child(div().flex_1())
+        .child(this.iconButton("dbx-copy-row", "Copy row", "Copy as tab-separated values", t, (cx) => this.copy(row.map((v) => v ?? "NULL").join("\t"), cx)))
+        .child(div().id("dbx-close-inspector").w(22).h(22).flex().items_center().justify_center().rounded(5).cursor_pointer()
+          .hover((s) => s.bg(t.hover)).tooltip("Close (Esc)").on_click((_e, cx) => { grid.selected = null; cx.notify(); }).child("×")))
+      .child(v_flex().id("dbx-inspector-body").flex_1().min_h(0).overflow_y_scrollbar().p(8).gap(6)
+        .children(grid.header.map((name, i) => {
+          const value = row[i];
+          return v_flex().id(`dbx-field-${i}`).gap(2).p(6).rounded(5).cursor_pointer().hover((s) => s.bg(t.hover))
+            .tooltip("Click to copy").on_click((_e, cx) => this.copy(value, cx))
+            .child(div().text_size(10).text_color(t.dim).child(name))
+            .child(div().text_size(12).font_family(settings().font_family ?? "JetBrains Mono")
+              .text_color(value === null ? t.dim : t.foreground).child(value === null ? "NULL" : value.length > 2000 ? `${value.slice(0, 2000)}…` : value || " "));
+        })));
+  }
+
+  tabs(t) {
+    const tab = (id, label, enabled) => div().id(`dbx-tab-${id}`).h_full().px(12).flex().items_center().text_size(12)
+      .border_b(2).border_color(this.tab === id ? t.accent : t.chrome)
+      .text_color(!enabled ? t.dim : this.tab === id ? t.foreground : t.muted)
+      .when(this.tab === id, (e) => e.font_semibold())
+      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => { this.tab = id; cx.notify(); }))
+      .when(!enabled, (e) => e.tooltip("Pick a table first"))
+      .child(label);
+    const hasTable = Boolean(this.sel?.table);
+    return h_flex().h(34).flex_none().px(6).items_center().bg(t.chrome).border_b(1).border_color(t.border)
+      .child(tab("data", "Data", hasTable))
+      .child(tab("structure", "Structure", hasTable))
+      .child(tab("sql", "SQL", true));
+  }
+
+  header(t) {
+    const conn = this.conn(this.sel.connId);
+    const tb = this.sel.table;
+    const parts = [conn.project, conn.id, this.sel.db].filter(Boolean);
+    return h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+      .child(div().flex_none().text_color(t.dim).text_size(12).child(parts.join("  ›  ")))
+      .when(Boolean(tb), (e) => e.child(div().text_color(t.dim).child("›")).child(div().min_w(0).truncate().font_semibold().child(L.tableLabel(conn.engine, tb))))
+      .child(div().flex_1())
+      .when(Boolean(tb), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
+        .child([tb.estRows != null ? `≈ ${L.formatCount(tb.estRows)} rows` : "", tb.bytes ? L.formatBytes(tb.bytes) : ""].filter(Boolean).join(" · "))));
+  }
+
+  dataView(t) {
+    const d = this.data;
+    const n = d.grid.rows.length;
+    const label = d.loading || this.struct.loading ? "Loading…" : d.error ? "" : n === 0 ? (d.search ? "no matches" : "no rows")
+      : n >= L.ROW_LIMIT ? `first ${L.ROW_LIMIT} ${d.search ? "matches" : "rows"}` : `${n} ${d.search ? "match" : "row"}${n === 1 ? "" : d.search ? "es" : "s"}`;
+    return v_flex().flex_1().min_h(0)
+      .child(h_flex().h(42).flex_none().px(10).gap(10).items_center().border_b(1).border_color(t.border)
+        .child(this.inputBox("search", this.searchInput, t, 320))
+        .child(div().flex_none().text_size(11).text_color(t.muted).child(label))
+        .child(div().flex_1())
+        .child(this.iconButton("dbx-to-sql", "Query in SQL", "Open a SELECT for this table in the SQL tab", t, (cx) => this.queryTable(cx))))
+      .when(Boolean(d.error || this.struct.error), (e) => e.child(this.errorBar(d.error || this.struct.error, t)))
+      .child(this.grid("dbx-data", d.grid, t, d.loading || this.struct.loading ? "Loading…" : "No columns"));
+  }
+
+  errorBar(text, t) {
+    return div().flex_none().px(14).py(8).border_b(1).border_color(t.border).text_size(12).text_color(t.ansi1).child(text);
+  }
+
+  structureView(t) {
+    const s = this.struct;
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const th = (w, label) => div().w(w).flex_none().px(8).text_size(10).text_color(t.dim).child(label);
+    const td = (w, text, color) => div().w(w).flex_none().px(8).truncate().text_color(color ?? t.foreground).child(text ?? "");
+    const section = (title, count) => h_flex().flex_none().gap(8).items_center().pt(14).pb(6).px(8)
+      .child(div().font_semibold().text_size(12).child(title)).child(div().text_size(11).text_color(t.dim).child(String(count)));
+    const pill = (text, color) => div().flex_none().px(4).rounded(3).text_size(9).bg(color).text_color(t.accent_foreground).child(text);
+    const conn = this.conn(this.sel.connId);
+    return v_flex().id("dbx-structure").flex_1().min_h(0).overflow_y_scrollbar().px(10).pb(16).text_size(12)
+      .when(Boolean(s.error), (e) => e.child(this.errorBar(s.error, t)))
+      .when(s.loading, (e) => e.child(div().p(12).text_color(t.dim).child("Loading…")))
+      .child(section("Columns", s.columns.length))
+      .child(h_flex().h(22).flex_none().items_center().border_b(1).border_color(t.border)
+        .child(th(240, "NAME")).child(th(200, "TYPE")).child(th(60, "NULL")).child(th(180, "DEFAULT")).child(th(120, "EXTRA")).child(div().flex_1().px(8).text_size(10).text_color(t.dim).child("COMMENT")))
+      .children(s.columns.map((c) => h_flex().h(24).flex_none().items_center().border_b(1).border_color(t.border).font_family(mono).text_size(11)
+        .child(h_flex().w(240).flex_none().px(8).gap(6).items_center().child(div().min_w(0).truncate().child(c.name))
+          .when(c.key === "PRI", (e) => e.child(pill("PK", t.accent)))
+          .when(c.key === "UNI", (e) => e.child(pill("UNI", t.ansi4)))
+          .when(s.fks.some((f) => f.fromColumn === c.name), (e) => e.child(pill("FK", t.ansi5))))
+        .child(td(200, c.type, t.muted)).child(td(60, c.nullable ? "yes" : "no", t.muted))
+        .child(td(180, c.default ?? "", t.dim)).child(td(120, c.extra, t.dim))
+        .child(div().flex_1().min_w(0).px(8).truncate().text_color(t.dim).child(c.comment))))
+      .child(section("Indexes", s.indexes.length))
+      .children(s.indexes.map((x) => h_flex().h(24).flex_none().items_center().border_b(1).border_color(t.border).font_family(mono).text_size(11)
+        .child(td(340, x.name)).child(td(80, x.kind, t.muted)).child(div().flex_1().min_w(0).px(8).truncate().text_color(t.muted).child(x.columns))))
+      .child(section("Foreign keys", s.fks.length))
+      .children(s.fks.map((f, i) => {
+        const target = this.open[conn.id]?.dbs?.[this.sel.db]?.tables?.find((x) => x.name === f.toTable && (!f.toSchema || x.schema === f.toSchema));
+        return h_flex().id(`dbx-fk-${i}`).h(24).flex_none().items_center().border_b(1).border_color(t.border).font_family(mono).text_size(11)
+          .child(td(240, f.fromColumn)).child(div().w(30).flex_none().text_color(t.dim).child("→"))
+          .child(div().px(8).truncate().text_color(target ? t.accent : t.muted).child(`${f.toSchema && f.toSchema !== "public" ? `${f.toSchema}.` : ""}${f.toTable}.${f.toColumn}`)
+            .when(Boolean(target), (e) => e.cursor_pointer().hover((st) => st.underline()).tooltip("Open this table")
+              .on_click((_e, cx) => this.openTable({ connId: conn.id, db: this.sel.db, table: target }, cx))))
+          .child(div().flex_1().min_w(0).px(8).truncate().text_color(t.dim).child(f.name));
+      }));
+  }
+
+  sqlView(t) {
+    const q = this.sql;
+    const writes = q.allowWrites;
+    const height = Math.max(140, Math.min(320, Math.round((this.size?.height ?? 700) * 0.32)));
+    return v_flex().flex_1().min_h(0)
+      .child(div().h(height).flex_none().border_b(1).border_color(this.typing.editor ? t.accent : t.border)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(Editor.new(this.editor).size_full()))
+      .child(h_flex().h(40).flex_none().px(10).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(this.iconButton("dbx-run", q.loading ? "Running…" : "Run  ⌃↵", "Run the selection, or the statement under the cursor", t, (cx) => this.runQuery(cx), { active: true }))
+        .child(h_flex().id("dbx-writes").gap(6).items_center().cursor_pointer().px(6).h(26).rounded(6).hover((s) => s.bg(t.hover))
+          .tooltip(writes ? "Statements can change the database" : "Only statements that read run")
+          .on_click((_e, cx) => { this.sql.allowWrites = !this.sql.allowWrites; this.sql.error = null; cx.notify(); })
+          .child(div().w(28).h(16).rounded(8).p(2).flex().bg(writes ? t.ansi1 : t.border).when(writes, (e) => e.justify_end())
+            .child(div().w(12).h(12).rounded(6).bg(t.background)))
+          .child(div().text_size(12).text_color(writes ? t.ansi1 : t.muted).child(writes ? "Changes allowed" : "Allow changes")))
+        .child(div().flex_1())
+        .child(div().text_size(11).text_color(t.muted).child(q.info)))
+      .when(writes, (e) => e.child(div().flex_none().px(14).py(4).bg(t.ansi1).text_color(t.accent_foreground).text_size(11)
+        .child(`Changes are allowed on ${this.sel.connId} / ${this.sel.db}. Statements run for real.`)))
+      .when(Boolean(q.error), (e) => e.child(this.errorBar(q.error, t)))
+      .child(this.grid("dbx-sql", q.grid, t, q.loading ? "Running…" : q.info ? q.info : "Results appear here."));
+  }
+
+  welcome(t) {
+    const running = this.conns.filter((c) => c.running).length;
+    return v_flex().flex_1().min_w(0).h_full().items_center().justify_center().gap(8).text_color(t.muted)
+      .child(div().text_size(16).font_semibold().text_color(t.foreground).child("DB Explorer"))
+      .child(div().text_size(12).child(this.conns.length ? `${this.conns.length} database containers found, ${running} running.` : "Looking for database containers…"))
+      .child(div().text_size(12).text_color(t.dim).child("Pick a container, then a database or a table on the left."));
+  }
+
+  render(cx) {
+    const t = theme();
+    const busy = this.discovering || Object.values(this.open).some((c) => c.loading || Object.values(c.dbs ?? {}).some((d) => d.loading));
+    const main = !this.sel
+      ? this.welcome(t)
+      : v_flex().flex_1().min_w(0).h_full().min_h(0)
+        .child(this.header(t))
+        .child(this.tabs(t))
+        .child(this.tab === "data" && this.sel.table ? this.dataView(t)
+          : this.tab === "structure" && this.sel.table ? this.structureView(t)
+            : this.sqlView(t));
+    return h_flex().id("dbx").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
+      .on_size_change((size, cx) => { this.size = size; cx.notify(); })
+      .track_focus(this.handle)
+      .on_key_down((e, cx) => this.onKey(e, cx))
+      .child(this.sidebar(t, busy))
+      .child(main);
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "global": {
+    "ctrl-shift-d": { "command": "tab.new", "args": { "mod": "db-explorer", "name": "DB Explorer" } },
+    "cmd-shift-d": { "command": "tab.new", "args": { "mod": "db-explorer", "name": "DB Explorer" } }
+  }
+}
