@@ -29,7 +29,8 @@ your terminals and agents. You can also run SQL.
 - **Draws the database diagram.** Tables as boxes with their columns, keys and types; foreign keys as
   lines with only horizontal and vertical segments. Draw all tables, or one table with its neighbours
   ("Around"), with 1, 2 or 3 levels of neighbours; click a table in the diagram to move the centre
-  there. Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
+  there. To go back to all tables, click **✕** next to **Around**, press Esc, or click **All tables**.
+  Drag with the mouse to move the diagram; the wheel moves it too (Shift+wheel: sideways). Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
   the whole diagram fits, and runs by itself when a new drawing appears. Click a table to put it in focus.
 - **Untangles the diagram.** The default layout moves the tables until their lines cross as little as
   possible: it counts the crossings of the lines as drawn and lowers them with a local search, then

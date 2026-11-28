@@ -522,6 +522,7 @@ export default class DbExplorer extends View {
     const k = e.keystroke;
     if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
+      if (this.tab === "diagram" && this.diagram.exitAround(cx)) { cx.stop_propagation(); return; }
       const grid = this.activeGrid();
       if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
     }

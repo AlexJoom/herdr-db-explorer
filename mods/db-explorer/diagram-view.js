@@ -53,6 +53,9 @@ export class Diagram {
     this.jobs = new Map(); // cache key → running search
     this.done = new Map(); // cache key → finished drawing
     this.fitPending = true;
+    this.pan = { x: 0, y: 0 }; // how far the drawing is moved, in script px
+    this.drag = null; // a mouse drag in progress
+    this.dragged = false; // the last press moved the drawing, so it is not a click
   }
 
   // Loads the columns and foreign keys of a database once; `run` executes SQL there.
@@ -196,9 +199,30 @@ export class Diagram {
     });
   }
 
-  setZoom(z, cx) {
+  // Zoom around a point of the canvas (the centre by default), so that point stays where it is.
+  setZoom(z, cx, anchor) {
+    const old = this.zoom;
     this.zoom = Math.min(2, Math.max(MIN_ZOOM, Math.round(z * 1000) / 1000));
+    const a = anchor ?? (this.lastArea ? { x: this.lastArea.w / 2, y: this.lastArea.h / 2 } : { x: 0, y: 0 });
+    const k = this.zoom / old;
+    this.pan = { x: (this.pan.x + a.x) * k - a.x, y: (this.pan.y + a.y) * k - a.y };
     cx.notify();
+  }
+
+  // Back from one table with its neighbours to the whole database. True when there was something to leave.
+  exitAround(cx) {
+    if (this.cache?.mode !== "around") return false;
+    this.mode = "all";
+    this.style = this.style === "layered" ? "layered" : "auto";
+    this.cache = null;
+    cx.notify();
+    return true;
+  }
+
+  // Keep the drawing on screen: a drawing smaller than the canvas sits in the middle.
+  clampPan(a, cw, ch) {
+    const axis = (p, size, view) => (size <= view ? (size - view) / 2 : Math.min(size - view, Math.max(0, p)));
+    this.pan = { x: axis(this.pan.x, cw, a.w), y: axis(this.pan.y, ch, a.h) };
   }
 
   step(dir, cx) {
@@ -223,7 +247,9 @@ export class Diagram {
   fit(view, cx) {
     const res = this.cache?.result;
     if (!res) return;
-    this.setZoom(this.fitZoom(view, res), cx);
+    this.zoom = this.fitZoom(view, res);
+    this.pan = { x: 0, y: 0 };
+    cx.notify();
   }
 
   // One SVG of the whole diagram, and a PNG when a converter is on the computer.
@@ -282,6 +308,7 @@ export class Diagram {
       .child(button("dbx-dg-all", "All tables", "Draw every table of the database", (cx) => { this.mode = "all"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "all"))
       .when(Boolean(focusLabel), (e) => e
         .child(button("dbx-dg-around", `Around ${focusLabel.length > 18 ? `${focusLabel.slice(0, 17)}…` : focusLabel}`, "Draw this table and its neighbours; click a table in the diagram to move the centre there", (cx) => { this.mode = "around"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around"))
+        .when(mode === "around", (e) => e.child(button("dbx-dg-around-exit", "✕", "Back to all tables (Esc)", (cx) => this.exitAround(cx))))
         .children([1, 2, 3].map((d) => {
           const count = this.levelCount(focus, d);
           return button(`dbx-dg-level-${d}`, String(d), `${d} level${d === 1 ? "" : "s"} of neighbours: ${count} tables`, (cx) => { this.mode = "around"; this.depth = d; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around" && this.depth === d);
@@ -368,7 +395,7 @@ export class Diagram {
   }
 
   canvas(view, t, conn, res, focus) {
-    if (this.fitPending) { this.fitPending = false; this.zoom = this.fitZoom(view, res); }
+    if (this.fitPending) { this.fitPending = false; this.zoom = this.fitZoom(view, res); this.pan = { x: 0, y: 0 }; }
     const z = this.zoom;
     const rows = z >= ROWS_FROM_ZOOM;
     const mono = settings().font_family ?? "JetBrains Mono";
@@ -400,7 +427,7 @@ export class Diagram {
         .cursor_pointer()
         .on_hover((h, cx) => { const next = h ? b.id : this.hover === b.id ? null : this.hover; if (next !== this.hover) { this.hover = next; cx.notify(); } })
         .tooltip(`${tb.label} · ${tb.columns.length} columns. Click to open.`)
-        .on_click((_e, cx) => view.openFromDiagram(tb, cx))
+        .on_click((_e, cx) => { if (this.dragged) return; view.openFromDiagram(tb, cx); })
         .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
           .child(div().min_w(0).truncate().font_semibold().text_size(12 * z).child(tb.partitions ? tb.label.replace(/ · \d+ partitions?$/, "") : tb.label))
           .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`))))
@@ -411,14 +438,56 @@ export class Diagram {
         .when(rows && more > 0, (e) => e.child(div().h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim).child(`… ${more} more columns`)));
     });
     const a = this.area(view);
-    return div().id("dbx-diagram").w(a.w).h(a.h).flex_none().overflow_scrollbar().bg(t.canvas)
-      .on_scroll_wheel((e, cx) => {
-        if (!(e.modifiers?.control || e.modifiers?.platform)) return;
-        const dy = e.delta?.y ?? 0;
-        if (dy) { this.setZoom(this.zoom * (dy > 0 ? 1.08 : 1 / 1.08), cx); cx.stop_propagation(); }
+    this.lastArea = a;
+    const cw = (res.width + MARGIN * 2) * z;
+    const ch = (res.height + MARGIN * 2) * z;
+    this.clampPan(a, cw, ch);
+    // Event positions are window px; the drawing is in script px.
+    const px = (v) => v / (settings().zoom || 1);
+    const local = (e) => (e.local_position ? { x: px(e.local_position.x), y: px(e.local_position.y) } : undefined);
+    // Drag with the left button to move the drawing; the wheel moves it too (Shift: sideways).
+    return div().id("dbx-diagram").relative().w(a.w).h(a.h).flex_none().overflow_hidden().bg(t.canvas)
+      .when(Boolean(this.drag?.moved), (e) => e.cursor_grabbing())
+      .when(!this.drag?.moved, (e) => e.cursor_grab())
+      .on_mouse_down("left", (e, cx) => {
+        view.handle?.focus();
+        this.dragged = false;
+        this.drag = { x: e.position.x, y: e.position.y, px: this.pan.x, py: this.pan.y, moved: false };
       })
-      .on_pinch((e, cx) => { this.setZoom(this.zoom * (1 + e.delta), cx); cx.stop_propagation(); })
-      .child(div().relative().w((res.width + MARGIN * 2) * z).h((res.height + MARGIN * 2) * z)
+      .on_window_mouse_move((e, cx) => {
+        const d = this.drag;
+        if (!d) return;
+        if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; }
+        const dx = px(e.position.x - d.x);
+        const dy = px(e.position.y - d.y);
+        if (!d.moved && Math.hypot(dx, dy) < 4) return;
+        d.moved = true;
+        this.dragged = true;
+        this.pan = { x: d.px - dx, y: d.py - dy };
+        cx.notify();
+      })
+      .on_window_mouse_up("left", (_e, cx) => {
+        if (!this.drag) return;
+        const moved = this.drag.moved;
+        this.drag = null;
+        if (moved) cx.notify();
+      })
+      .on_scroll_wheel((e, cx) => {
+        const dx = e.delta?.x ?? 0;
+        const dy = e.delta?.y ?? 0;
+        if (e.modifiers?.control || e.modifiers?.platform) {
+          if (dy) this.setZoom(this.zoom * (dy > 0 ? 1.08 : 1 / 1.08), cx, local(e));
+        } else if (e.modifiers?.shift && !dx) {
+          this.pan = { x: this.pan.x - dy, y: this.pan.y };
+          cx.notify();
+        } else {
+          this.pan = { x: this.pan.x - dx, y: this.pan.y - dy };
+          cx.notify();
+        }
+        cx.stop_propagation();
+      })
+      .on_pinch((e, cx) => { this.setZoom(this.zoom * (1 + e.delta), cx, local(e)); cx.stop_propagation(); })
+      .child(div().absolute().left(-this.pan.x).top(-this.pan.y).w(cw).h(ch)
         .children(lines).children(boxes).children(hotLines));
   }
 }

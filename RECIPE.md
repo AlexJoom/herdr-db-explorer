@@ -36,7 +36,9 @@ structure or an SQL editor for the picked table or database.
 
 - **Diagram.** A 40px toolbar: **All tables**, **Around <table>** (when a table is picked), zoom
   − / 100% / + / **Fit**, "37 tables · 36 foreign keys" and **Load again**. Below it a canvas on the
-  theme `canvas` color that scrolls both ways. Each table is a box on `surface` with a 28px header on
+  theme `canvas` color. A left-button drag moves the drawing (grab cursor); the wheel moves it too,
+  Shift+wheel sideways, Ctrl+wheel zooms around the pointer. A drawing smaller than the canvas sits in
+  the middle. Each table is a box on `surface` with a 28px header on
   `raised` (the focused table: `selected` header and a 2px accent border), then up to 14 rows of 20px:
   a PK (yellow, ansi3) or FK (magenta, ansi5) marker, the name (semibold for keys) and the short type
   on the right; "… 12 more columns" below. Lines are 1.25px in `input` color; lines of the focused
@@ -44,7 +46,7 @@ structure or an SQL editor for the picked table or database.
   the referenced end.
 
 - **Diagram toolbar** (left to right): **Untangled** / **Clustered** / **Layered** (by default
-  Clustered for all tables, Untangled around one; picking All or Around goes back to that default), **All tables** / **Around <table>**,
+  Clustered for all tables, Untangled around one; picking All or Around goes back to that default), **All tables** / **Around <table>** with a **✕** that goes back to all tables (Esc does the same),
   levels 1 / 2 / 3, zoom − / 37% / + / **Fit**, then "57 tables · 61 links · 14 crossings" (it shortens
   when the pane is narrow; the tooltip shows it all) (or "Untangling… 40%"),
   **Export** and **Load again**. Below 30% zoom the boxes show only their titles.
