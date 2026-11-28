@@ -48,6 +48,7 @@ export class Diagram {
     this.mode = "auto"; // auto | all | around
     this.hover = null;
     this.cache = null;
+    this.depth = 1; // levels of neighbours in "Around"
     this.style = "auto"; // auto | untangled | clustered | layered; auto: clustered for all tables, untangled around one
     this.jobs = new Map(); // cache key → running search
     this.done = new Map(); // cache key → finished drawing
@@ -84,6 +85,15 @@ export class Diagram {
     return sel?.table && sel.table.kind === "table" ? L.tableId(conn.engine, sel.table.schema, sel.table.name) : null;
   }
 
+  // How many tables a level of neighbours holds, for the level buttons.
+  levelCount(focus, depth) {
+    if (!this.input || !focus) return 0;
+    this.levels ??= new Map();
+    const key = `${this.key}|${focus}|${depth}`;
+    if (!this.levels.has(key)) this.levels.set(key, neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus, depth).ids.size);
+    return this.levels.get(key);
+  }
+
   effectiveMode(focus) {
     if (this.mode !== "auto") return this.mode === "around" && !focus ? "all" : this.mode;
     if (focus && this.input.tables.length > 40) return "around";
@@ -100,7 +110,7 @@ export class Diagram {
   computed(focus, cx) {
     const mode = this.effectiveMode(focus);
     const style = this.styleFor(mode);
-    const set = `${this.key}|${mode}|${mode === "around" ? focus : ""}`;
+    const set = `${this.key}|${mode}|${mode === "around" ? `${focus}|${this.depth}` : ""}`;
     const cacheKey = `${set}|${style}`;
     const run = `${set}|${style}`;
     const job = this.jobs.get(run);
@@ -109,7 +119,7 @@ export class Diagram {
       if (job) this.cache.progress = job.progress;
       return this.cache;
     }
-    const { ids, links } = mode === "around" ? neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus) : { ids: null, links: this.input.links };
+    const { ids, links } = mode === "around" ? neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus, this.depth) : { ids: null, links: this.input.links };
     const tables = ids ? this.input.tables.filter((t) => ids.has(t.id)) : this.input.tables;
     const tooMany = mode === "all" && tables.length > ALL_LIMIT && !this.forceAll;
     let result = null;
@@ -124,7 +134,7 @@ export class Diagram {
       }
     }
     if (this.cache?.result !== result) this.fitPending = true;
-    this.cache = { key: cacheKey, mode, style, result, tooMany, count: tables.length, linkCount: links.length, progress };
+    this.cache = { key: cacheKey, mode, style, run, result, tooMany, count: tables.length, linkCount: links.length, progress };
     return this.cache;
   }
 
@@ -254,7 +264,7 @@ export class Diagram {
   }
 
   toolbar(view, t, info, focus) {
-    const button = (id, label, tooltip, onClick, active = false) => div().id(id).h(24).px(8).flex().items_center().rounded(5).text_size(11)
+    const button = (id, label, tooltip, onClick, active = false) => div().id(id).h(24).px(8).flex_none().flex().items_center().rounded(5).text_size(11)
       .border_1().border_color(active ? t.accent : t.border).text_color(active ? t.foreground : t.muted).bg(active ? t.selected : t.background)
       .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(tooltip).on_click((_e, cx) => onClick(cx)).child(label);
     const mode = info?.mode;
@@ -269,14 +279,20 @@ export class Diagram {
       .child(button("dbx-dg-layered", "Layered", "The quick layered layout, referenced tables on the left", (cx) => { this.style = "layered"; this.cache = null; cx.notify(); }, info?.style === "layered"))
       .child(div().w(10))
       .child(button("dbx-dg-all", "All tables", "Draw every table of the database", (cx) => { this.mode = "all"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "all"))
-      .when(Boolean(focusLabel), (e) => e.child(button("dbx-dg-around", `Around ${focusLabel}`, "Draw this table and the tables it links to", (cx) => { this.mode = "around"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around")))
+      .when(Boolean(focusLabel), (e) => e
+        .child(button("dbx-dg-around", `Around ${focusLabel.length > 18 ? `${focusLabel.slice(0, 17)}…` : focusLabel}`, "Draw this table and its neighbours; click a table in the diagram to move the centre there", (cx) => { this.mode = "around"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around"))
+        .children([1, 2, 3].map((d) => {
+          const count = this.levelCount(focus, d);
+          return button(`dbx-dg-level-${d}`, String(d), `${d} level${d === 1 ? "" : "s"} of neighbours: ${count} tables`, (cx) => { this.mode = "around"; this.depth = d; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around" && this.depth === d);
+        })))
       .child(div().w(10))
       .child(button("dbx-dg-out", "−", "Zoom out (Ctrl+wheel or pinch)", (cx) => this.step(-1, cx)))
       .child(button("dbx-dg-reset", `${Math.round(this.zoom * 100)}%`, "Back to 100%", (cx) => this.setZoom(1, cx)))
       .child(button("dbx-dg-in", "+", "Zoom in", (cx) => this.step(1, cx)))
       .child(button("dbx-dg-fit", "Fit", "Zoom in or out so the whole diagram fits", (cx) => this.fit(view, cx)))
-      .child(div().flex_1())
-      .child(div().text_size(11).text_color(t.muted).child(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}` : ""))
+      .child(div().flex_1().min_w(0).flex().justify_end().text_size(11).text_color(t.muted)
+        .tooltip(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}` : "")
+        .child(div().truncate().child(info ? `${info.count} tables · ${info.linkCount} links · ${status}` : "")))
       .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
       .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }));
   }
@@ -302,7 +318,7 @@ export class Diagram {
       this.autoExported = true;
       cx.spawn(async (cx) => { await cx.sleep(0); this.exportImage(view, cx); });
     }
-    const job = info.progress != null ? this.jobs.get(`${this.key}|${info.mode}|${info.mode === "around" ? focus : ""}|${info.style}`) : null;
+    const job = info.progress != null ? this.jobs.get(info.run) : null;
     if (job) return wrap(div().relative().flex_none().child(div().opacity(0.22).child(this.canvas(view, t, conn, info.result, focus))).child(this.working(view, t, job)), info);
     return wrap(this.canvas(view, t, conn, info.result, focus), info);
   }

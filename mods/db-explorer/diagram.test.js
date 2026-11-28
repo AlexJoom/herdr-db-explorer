@@ -95,3 +95,11 @@ test("the drawing starts at the top left", () => {
   assert.equal(Math.min(...r.boxes.map((b) => b.x)), 0);
   check(r);
 });
+
+test("neighbourhood by levels", () => {
+  const links = [{ from: "b", to: "a" }, { from: "c", to: "b" }, { from: "d", to: "c" }, { from: "e", to: "d" }];
+  const ids = ["a", "b", "c", "d", "e"];
+  assert.deepEqual([...neighbourhood(ids, links, "c", 1).ids].sort(), ["b", "c", "d"]);
+  assert.deepEqual([...neighbourhood(ids, links, "c", 2).ids].sort(), ["a", "b", "c", "d", "e"]);
+  assert.equal(neighbourhood(ids, links, "a", 2).links.length, 2);
+});

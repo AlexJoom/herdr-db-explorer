@@ -171,3 +171,17 @@ test("diagramInput builds tables and links for both engines", async () => {
   assert.equal(d.tables[1].columns[2].type, "timestamp");
   assert.equal(d.tables[0].label, "users");
 });
+
+test("partitions: counted on their table, and in the diagram label", async () => {
+  const { parseTables, diagramInput, tablesSql, foreignKeysSql, allColumnsSql } = await import("./logic.js");
+  const t = parseTables("pg", "name,schema,kind,est_rows,bytes,partitions\nlogs,public,table,120,9000,28\nusers,public,table,5,100,<<NULL>>\n");
+  assert.equal(t[0].partitions, 28);
+  assert.equal(t[1].partitions, null);
+  assert.equal(parseTables("mysql", '<resultset><row><field name="name">a</field><field name="schema"></field><field name="kind">table</field><field name="est_rows">1</field><field name="bytes">2</field><field name="partitions" xsi:nil="true" /></row></resultset>')[0].partitions, null);
+  const d = diagramInput("pg", "tbl,sch,name,type,key,parts\nlogs,public,id,uuid,PRI,28\nusers,public,id,int,PRI,<<NULL>>\n", "name,from_table,from_column,to_table,to_column,from_schema,to_schema\n");
+  assert.equal(d.tables[0].label, "logs · 28 partitions");
+  assert.equal(d.tables[1].label, "users");
+  assert.match(tablesSql("pg", "x"), /not c\.relispartition/);
+  assert.match(allColumnsSql("pg", "x"), /not c\.relispartition/);
+  assert.match(foreignKeysSql("pg", "x", null), /not rf\.relispartition and not rt\.relispartition/);
+});

@@ -258,24 +258,41 @@ export function databasesSql(engine) {
     : "select datname as name from pg_database where datallowconn and not datistemplate order by datname";
 }
 
+// PostgreSQL partitions, collected under the table they belong to: how many leaf partitions, and
+// the sum of their rows and sizes. Works with nested partitions.
+const PG_PARTS = `with recursive tree(root, oid) as (
+  select i.inhparent, i.inhrelid from pg_inherits i join pg_class p on p.oid = i.inhparent
+  where p.relkind = 'p' and not p.relispartition
+  union all
+  select t.root, i.inhrelid from pg_inherits i join tree t on i.inhparent = t.oid
+), parts as (
+  select t.root, count(*) filter (where x.relkind <> 'p') as n, sum(greatest(x.reltuples, 0))::bigint as rows,
+    sum(pg_total_relation_size(x.oid)) as bytes
+  from tree t join pg_class x on x.oid = t.oid group by t.root
+)
+`;
+
 export function tablesSql(engine, database) {
   if (engine === "mysql") {
     return `SELECT table_name AS name, '' AS \`schema\`, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind,
-  table_rows AS est_rows, data_length + index_length AS bytes
+  table_rows AS est_rows, data_length + index_length AS bytes, NULL AS partitions
 FROM information_schema.tables WHERE table_schema = ${quoteLiteral(database)} ORDER BY table_name`;
   }
-  return `select c.relname as name, n.nspname as schema,
+  // Partitions are left out; their table shows their count, rows and size.
+  return `${PG_PARTS}select c.relname as name, n.nspname as schema,
   case c.relkind when 'v' then 'view' when 'm' then 'matview' when 'f' then 'foreign' else 'table' end as kind,
-  greatest(c.reltuples, 0)::bigint as est_rows, pg_total_relation_size(c.oid) as bytes
-from pg_class c join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r', 'p', 'v', 'm', 'f')
+  coalesce(parts.rows, greatest(c.reltuples, 0)::bigint) as est_rows,
+  coalesce(parts.bytes, 0) + pg_total_relation_size(c.oid) as bytes, parts.n as partitions
+from pg_class c join pg_namespace n on n.oid = c.relnamespace left join parts on parts.root = c.oid
+where c.relkind in ('r', 'p', 'v', 'm', 'f') and not c.relispartition
   and n.nspname not in ('pg_catalog', 'information_schema')
   and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'
 order by 2, 1`;
 }
 
-export const parseTables = (engine, text) => parseOutput(engine, text).rows.map(([name, schema, kind, rows, bytes]) => ({
+export const parseTables = (engine, text) => parseOutput(engine, text).rows.map(([name, schema, kind, rows, bytes, partitions]) => ({
   name, schema: schema || "", kind, estRows: rows == null ? null : Number(rows), bytes: bytes == null ? null : Number(bytes),
+  partitions: partitions == null || partitions === "" ? null : Number(partitions),
 }));
 
 const pgRegclass = (schema, table) => pgLiteral(`"${schema.replace(/"/g, '""')}"."${table.replace(/"/g, '""')}"`);
@@ -342,7 +359,7 @@ join pg_class rf on rf.oid = c.conrelid join pg_namespace nf on nf.oid = rf.reln
 join pg_class rt on rt.oid = c.confrelid join pg_namespace nt on nt.oid = rt.relnamespace
 join pg_attribute af on af.attrelid = c.conrelid and af.attnum = k.col
 join pg_attribute at on at.attrelid = c.confrelid and at.attnum = k.refcol
-where c.contype = 'f'${where}
+where c.contype = 'f' and not rf.relispartition and not rt.relispartition${where}
 order by 2, 1, k.n`;
 }
 
@@ -544,15 +561,17 @@ export function treeRows(connections, open, filter, showSystem) {
 // Every column of every table in a database, for the diagram.
 export function allColumnsSql(engine, database) {
   if (engine === "mysql") {
-    return `SELECT c.table_name AS tbl, '' AS sch, c.column_name AS name, c.column_type AS type, c.column_key AS \`key\`
+    return `SELECT c.table_name AS tbl, '' AS sch, c.column_name AS name, c.column_type AS type, c.column_key AS \`key\`, NULL AS parts
 FROM information_schema.columns c JOIN information_schema.tables t
   ON t.table_schema = c.table_schema AND t.table_name = c.table_name AND t.table_type = 'BASE TABLE'
 WHERE c.table_schema = ${quoteLiteral(database)} ORDER BY c.table_name, c.ordinal_position`;
   }
-  return `select c.relname as tbl, n.nspname as sch, a.attname as name, format_type(a.atttypid, a.atttypmod) as type,
-  case when exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)) then 'PRI' else '' end as key
+  return `${PG_PARTS}select c.relname as tbl, n.nspname as sch, a.attname as name, format_type(a.atttypid, a.atttypmod) as type,
+  case when exists (select 1 from pg_index i where i.indrelid = c.oid and i.indisprimary and a.attnum = any(i.indkey)) then 'PRI' else '' end as key,
+  parts.n as parts
 from pg_attribute a join pg_class c on c.oid = a.attrelid join pg_namespace n on n.oid = c.relnamespace
-where c.relkind in ('r', 'p') and a.attnum > 0 and not a.attisdropped
+  left join parts on parts.root = c.oid
+where c.relkind in ('r', 'p') and not c.relispartition and a.attnum > 0 and not a.attisdropped
   and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'
 order by 2, 1, a.attnum`;
 }
@@ -562,9 +581,13 @@ export const tableId = (engine, schema, name) => (engine === "pg" ? `${schema}.$
 // Columns and foreign keys → the input of the diagram layout.
 export function diagramInput(engine, columnsText, fksText) {
   const tables = new Map();
-  for (const [tbl, sch, name, type, key] of parseOutput(engine, columnsText).rows) {
+  for (const [tbl, sch, name, type, key, parts] of parseOutput(engine, columnsText).rows) {
     const id = tableId(engine, sch, tbl);
-    if (!tables.has(id)) tables.set(id, { id, name: tbl, schema: sch || "", label: tableLabel(engine, { name: tbl, schema: sch }), columns: [] });
+    if (!tables.has(id)) {
+      const n = parts ? Number(parts) : 0;
+      const label = tableLabel(engine, { name: tbl, schema: sch }) + (n ? ` · ${n} partition${n === 1 ? "" : "s"}` : "");
+      tables.set(id, { id, name: tbl, schema: sch || "", label, partitions: n || null, columns: [] });
+    }
     tables.get(id).columns.push({ name, type: shortType(type), key: key || "" });
   }
   const links = parseForeignKeys(engine, fksText)

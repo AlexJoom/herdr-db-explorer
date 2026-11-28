@@ -45,7 +45,8 @@ structure or an SQL editor for the picked table or database.
 
 - **Diagram toolbar** (left to right): **Untangled** / **Clustered** / **Layered** (by default
   Clustered for all tables, Untangled around one; picking All or Around goes back to that default), **All tables** / **Around <table>**,
-  zoom − / 37% / + / **Fit**, then "57 tables · 61 foreign keys · 14 crossings" (or "Untangling… 40%"),
+  levels 1 / 2 / 3, zoom − / 37% / + / **Fit**, then "57 tables · 61 links · 14 crossings" (it shortens
+  when the pane is narrow; the tooltip shows it all) (or "Untangling… 40%"),
   **Export** and **Load again**. Below 30% zoom the boxes show only their titles.
 
 ## How it behaves
@@ -68,7 +69,14 @@ structure or an SQL editor for the picked table or database.
   ("DELETE 3") shows as the result. After a write, the table list loads again.
 - Picking a database opens the SQL tab; picking a table opens Data (or stays on Structure).
   The SQL text is kept in `localStorage` per container and database.
-- Props: `container`, `database`, `table`, `tab`, `sql` open that place directly.
+- Props: `container`, `database`, `table`, `tab`, `sql` open that place directly; `diagram`
+  (`all`, `around`), `depth` (1–3), `layout` and `export` set up the diagram.
+- PostgreSQL partitions: every catalog query leaves out `relispartition` tables. A recursive query over
+  `pg_inherits` gives each partitioned root its leaf count and the sum of `reltuples` and
+  `pg_total_relation_size`; the sidebar shows "28 parts", the header "28 partitions", a diagram box
+  "logs_logevent · 28 partitions". Foreign keys between partitions (inherited copies) are left out.
+- Around: the level buttons 1, 2, 3 beside "Around <table>" (tooltip: how many tables that level
+  holds) switch to that many levels of neighbours; a click on a box makes it the centre.
 - Diagram data: all columns of the base tables and all foreign keys of the database, in two queries.
   "Around" is the default when a table is picked and the database has more than 40 tables; "All" with
   more than 120 tables asks first. Layout (`diagram.js`): break cycles with a depth-first search;

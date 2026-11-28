@@ -18,7 +18,9 @@ your terminals and agents. You can also run SQL.
   container with `docker exec`. The password stays in the container: the command names the
   environment variable that holds it (`MYSQL_ROOT_PASSWORD`, `POSTGRES_PASSWORD` and others).
   DDEV databases use the DDEV defaults.
-- **Browses.** Databases, tables and views with their estimated row counts. The first 200 rows of
+- **Browses.** Databases, tables and views with their estimated row counts. PostgreSQL partitions
+  show as one table, as PostgreSQL treats them: the table shows how many partitions it has, and the
+  sum of their rows and sizes. The first 200 rows of
   a table, with a search in all columns. Click a row to see all its values; click a value to copy it.
 - **Shows the structure.** Columns with types, keys, defaults and comments. Indexes. Foreign keys,
   with a link to the table they point to.
@@ -26,7 +28,8 @@ your terminals and agents. You can also run SQL.
   the statement under the cursor. Each database keeps its own SQL text. Results show up to 1,000 rows.
 - **Draws the database diagram.** Tables as boxes with their columns, keys and types; foreign keys as
   lines with only horizontal and vertical segments. Draw all tables, or one table with its neighbours
-  ("Around"). Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
+  ("Around"), with 1, 2 or 3 levels of neighbours; click a table in the diagram to move the centre
+  there. Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
   the whole diagram fits, and runs by itself when a new drawing appears. Click a table to put it in focus.
 - **Untangles the diagram.** The default layout moves the tables until their lines cross as little as
   possible: it counts the crossings of the lines as drawn and lowers them with a local search, then
@@ -78,7 +81,7 @@ herdr-app do tab.new --mod db-explorer --name "wp_posts" \
 ```
 
 `tab` is `data`, `structure`, `sql` or `diagram`. `sql` puts a query in the editor and runs it.
-`diagram` is `all` or `around`, `layout` is `untangled`, `clustered` or `layered`, and
+`diagram` is `all` or `around`, `depth` is the number of levels around a table (1 to 3), `layout` is `untangled`, `clustered` or `layered`, and
 `"export": true` saves the diagram once it is drawn.
 
 ### Results on real schemas
@@ -90,7 +93,7 @@ Crossings of the drawn lines, with the 15-second limit, in Node.js:
 | Case management app | 57 | 61 | 613 | 20 | **4** |
 | Volunteer management app | 89 | 122 | 2,243 | 121 | **34** |
 | Volunteer management app, around one table | 37 | 36 | 370 | **0** | 7 |
-| Error tracker (mostly partitions) | 295 | 429 | 71,258 | 2,954 | **1,092** |
+| Error tracker, partitions as one table | 72 | 102 | 1,788 | 55 | **39** |
 
 In Clustered, a table with one link sits a median 43 px from its neighbour (Untangled: 165 to 542 px).
 The first, second and last graph are not planar, so no layout can draw them without crossings. By
@@ -101,7 +104,6 @@ default the diagram uses Clustered for all tables and Untangled around one table
 - Only Docker containers on this computer. Databases on other servers are not supported yet.
 - MySQL and MariaDB show no column names for a query with no rows.
 - Values are cut at 500 characters in the table view.
-- PostgreSQL partitions show as separate tables, so a partitioned schema makes a crowded diagram.
 - A diagram of more than 120 tables is drawn only after you confirm it.
 - Each query starts a `docker exec`, so a query takes about half a second or more.
 

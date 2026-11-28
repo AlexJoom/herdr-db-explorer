@@ -194,6 +194,7 @@ export default class DbExplorer extends View {
             this.openTable({ connId: conn.id, db, table }, cx);
             if (p.diagram) this.diagram.mode = p.diagram;
             if (p.layout) this.diagram.style = p.layout;
+            if (p.depth) this.diagram.depth = Number(p.depth);
             if (p.tab) this.showTab(p.tab, cx);
             if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }
           }
@@ -453,7 +454,8 @@ export default class DbExplorer extends View {
     return base.pl(44).cursor_pointer().hover((s) => s.bg(t.hover)).when(active, (e) => e.bg(t.selected))
       .child(div().flex_1().min_w(0).truncate().child(L.tableLabel(row.conn.engine, tb)))
       .when(tb.kind !== "table", (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).child(tb.kind)))
-      .when(tb.estRows !== null && tb.kind === "table", (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatCount(tb.estRows))));
+      .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().text_size(9).text_color(t.dim).tooltip(`${tb.partitions} partitions, shown as one table`).child(`${tb.partitions} parts`)))
+      .when(tb.estRows !== null && tb.kind === "table" && !tb.partitions, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatCount(tb.estRows))));
   }
 
   sidebar(t, spinning) {
@@ -575,7 +577,7 @@ export default class DbExplorer extends View {
       .when(Boolean(tb), (e) => e.child(div().text_color(t.dim).child("›")).child(div().min_w(0).truncate().font_semibold().child(L.tableLabel(conn.engine, tb))))
       .child(div().flex_1())
       .when(Boolean(tb), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
-        .child([tb.estRows != null ? `≈ ${L.formatCount(tb.estRows)} rows` : "", tb.bytes ? L.formatBytes(tb.bytes) : ""].filter(Boolean).join(" · "))));
+        .child([tb.partitions ? `${tb.partitions} partitions` : "", tb.estRows != null ? `≈ ${L.formatCount(tb.estRows)} rows` : "", tb.bytes ? L.formatBytes(tb.bytes) : ""].filter(Boolean).join(" · "))));
   }
 
   dataView(t) {
