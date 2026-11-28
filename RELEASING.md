@@ -15,7 +15,8 @@ Use `MAJOR.MINOR.PATCH`:
 
 1. Set `"version"` in `mods/db-explorer/mod.json` and in `package.json`.
 2. Add the version at the top of `CHANGELOG.md`, with the date and what is new for the user.
-3. Run `npm test` and `herdr-app check mods/db-explorer`.
+3. Run `npm test` and `herdr-app check mods/db-explorer`. If `update.js` or `version.js` changed, also
+   run `scripts/test-update.sh`.
 4. Commit: `release: 1.5.0`.
 
 ## 3. Tag and release
@@ -32,6 +33,7 @@ another version. Tags with a pre-release part (`v1.5.0-beta.1`) are not offered 
 ## 4. Check
 
 - `git ls-remote --tags --refs https://github.com/AlexJoom/herdr-db-explorer.git` shows the new tag.
+- `scripts/test-update.sh github` passes: a copy at 0.0.1 updates to the new release.
 - In an installed copy with an older version, the sidebar shows the new version, and **Update**
   installs it. To test again, delete `~/.config/herdr-app/data/db-explorer/updates.json` (the check
   runs at most once a day).
