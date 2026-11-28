@@ -1,0 +1,42 @@
+# Changelog
+
+All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
+The version in `mods/db-explorer/mod.json` is the version of the files.
+
+## 1.4.0 (2026-11-28)
+
+- **Drag to move the diagram.** Hold the left mouse button and drag. The wheel moves it too
+  (Shift+wheel: sideways); Ctrl+wheel and pinch zoom around the pointer.
+- **A way back from Around.** Click **✕** next to **Around \<table\>**, or press Esc, to see all tables again.
+- **New versions.** Once a day, DB Explorer reads the release tags from GitHub. When a newer release is
+  available, the sidebar says so, with **Update**, **What's new**, **Not now** and **Stop checking**.
+  **Update** downloads the release, checks it, and installs it in place of the old version.
+- `mod.json` has a version number, and this changelog lists all versions.
+
+## 1.3.0 (2026-11-28)
+
+- **Manual sign-in**, when a container refuses the automatic sign-in, with **Test connection**.
+- **Typed passwords are not kept on disk** and never appear in a command line.
+- **Remember in the system keyring** (optional, with `secret-tool`).
+- **Install with your agent**: a prompt in the README.
+
+## 1.2.0 (2026-11-28)
+
+- **Safety for work computers**: a banner for Docker on another machine, a **prod** badge, reads with
+  the application's own user, and a Security section in the README.
+
+## 1.1.1 (2026-11-28)
+
+- Long table names fit their box in the diagram and in the export; the export says the level.
+
+## 1.1.0 (2026-11-28)
+
+- **PostgreSQL partitions as one table**, and **neighbours by level** (1, 2 or 3) around a table.
+
+## 1.0.0 (2026-11-28)
+
+- **Untangled** and **Clustered** diagram layouts, a loading card, **Fit** and **Export**.
+
+## 0.1.0-alpha.1 (2026-11-28)
+
+- The first version: databases in Docker containers, tables, structure, SQL and the diagram.

@@ -115,6 +115,26 @@ structure or an SQL editor for the picked table or database.
   data folder and an HTML page that scales the SVG (max 16000 px a side). Files go to
   `$(xdg-user-dir PICTURES)/DB Explorer/<container>-<db>[-around-<table>]-<local time>.svg|png`.
 
+- New versions (`update.js`, `version.js`): `mod.json` has `"version"`. At start, unless
+  `data/db-explorer/updates.json` says `off`, and at most once in 24 h, `git ls-remote --tags --refs`
+  on the repository gives the newest `vX.Y.Z` tag (pre-releases left out); the result is kept in
+  `updates.json` with the time. A newer release than the installed one, and newer than a skipped one,
+  shows a box under the sidebar header on `raised`: "A new version of DB Explorer", "Version 1.5.0 is
+  available. You have 1.4.0.", then **Update** (solid), **What's new** (opens the release page),
+  **Not now** (skips that version) and **Stop checking** (sets `off`). Update: `git clone --depth 1
+  --branch v<version>` into `data/db-explorer/update/`, the new `mod.json` must say that version,
+  `herdr-app check` must pass, then `mv` the mod folder to `<folder>.old`, `cp -R` the new one, and
+  remove `.old` (or move it back when the copy fails). Afterwards: "Version 1.5.0 is installed. Open a
+  new tab to use it." with **Open a new tab** (`run("tab.new", …)`). A mod folder that is a symbolic link
+  gets no Update button; the text says to run `git pull` in the link's target.
+
+- Diagram moving: the canvas is `overflow_hidden` with the drawing in an absolute div at
+  (−pan.x, −pan.y). A left-button drag moves it (4 px before it counts; then a click on a box does not
+  open the table); `on_window_mouse_move` follows the pointer outside the canvas and
+  `on_window_mouse_up` ends the drag. The wheel moves it, Shift+wheel sideways, Ctrl+wheel and pinch
+  zoom around the pointer, the toolbar zoom around the middle. A drawing smaller than the canvas sits in
+  the middle. Esc in the Diagram tab, or the ✕ after **Around**, goes back to all tables.
+
 - Safety: before discovery, `sh -c` prints "context|host" (DOCKER_HOST wins over `docker context
   show` + `docker context inspect`); anything but `unix://` or `npipe://` is remote. A remote target
   shows a red banner under the sidebar header ("Docker talks to "<name>", not to this computer", the
@@ -158,8 +178,11 @@ structure or an SQL editor for the picked table or database.
   `on_item_click`), `InputState` for the filter and search, `EditorState`/`Editor` for SQL,
   `exec("docker", …)`, `notify` for "Copied", `localStorage`.
 - `diagram.js`: the layout, pure functions. `diagram-view.js`: the Diagram tab, boxes and line
-  segments as absolutely placed divs (`.absolute().left().top()`) inside one `overflow_scrollbar` area
-  with an explicit size from `on_size_change`.
+  segments as absolutely placed divs (`.absolute().left().top()`) inside one `overflow_hidden` area
+  with an explicit size from `on_size_change`, moved by a pan offset (a scroll area cannot be moved
+  from code).
+- `update.js`: the check for new versions and the update; `version.js`: version and tag parsing,
+  pure functions.
 - `logic.js`: everything that can run under `node --test`: discovery, sign-in, scripts, parsers,
   SQL for both engines, the statement splitter, the read-only check, the tree rows.
 - `mod.json`: `place: none` and a palette entry. `refresh.svg`.
@@ -187,4 +210,6 @@ structure or an SQL editor for the picked table or database.
   **Allow changes** is on, and the server refuses a write in read-only mode too.
 - The diagram of a database with foreign keys shows boxes and orthogonal lines that start at the
   foreign key row and end at the referenced row, with no overlapping boxes; Fit shows all of it.
+- A drag moves the diagram, and Esc leaves Around.
+- With an older version in `mod.json`, the sidebar offers the newest release, and **Update** installs it.
 - `npm test` passes.

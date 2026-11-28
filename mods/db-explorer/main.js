@@ -2,9 +2,10 @@
 // The sidebar layout and the table grid follow herdr-postgres by Thies Edeling (MIT).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
-import { appHome, checking, exec, notify, props, readTextFile, settings, theme, writeTextFile } from "herdr";
+import { appHome, checking, exec, notify, props, readTextFile, run, settings, theme, writeTextFile } from "herdr";
 import * as L from "./logic.js";
 import { Diagram } from "./diagram-view.js";
+import { checkForUpdate, installVersion, openLink, skipVersion, stopChecking } from "./update.js";
 
 const ROW_H = 26;
 const GRID_ROW_H = 24;
@@ -165,6 +166,9 @@ export default class DbExplorer extends View {
     this.editor.on("blur", (_e, cx) => { this.typing.editor = false; cx.notify(); });
 
     if (!checking()) this.discover(cx);
+    // Once a day at most: is a newer release on GitHub?
+    this.update = null;
+    if (!checking()) cx.spawn(async (cx) => { this.update = await checkForUpdate().catch(() => null); cx.notify(); });
   }
 
   input(name, placeholder, { change, submit }) {
@@ -807,6 +811,7 @@ export default class DbExplorer extends View {
           .hover((s) => s.bg(t.hover)).tooltip("Load again").on_click((_e, cx) => this.refresh(cx))
           .child(spinning ? icon.spin(900) : icon)))
       .when(Boolean(this.target?.remote), (e) => e.child(this.targetBanner(t)))
+      .when(Boolean(this.update), (e) => e.child(this.updateBanner(t)))
       .child(h_flex().flex_none().px(8).py(6).border_b(1).border_color(t.border).child(this.inputBox("filter", this.filterInput, t)))
       .when(Boolean(this.connsError), (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.ansi1).child(this.connsError)))
       .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers…")))
@@ -815,6 +820,53 @@ export default class DbExplorer extends View {
           (range) => withStart.slice(range.start, range.end).map((row) => this.treeRow(row, t))).size_full()
           .on_item_click((key, cx) => this.clickTree(key, cx)))
         .child(Scrollbar.vertical("dbx-tree").absolute().inset_0()));
+  }
+
+  // A newer release is on GitHub: what it is, and a way to install it, read about it, or hush.
+  updateBanner(t) {
+    const u = this.update;
+    const link = (id, label, tooltip, onClick, solid = false) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(5).text_size(11)
+      .when(solid, (e) => e.bg(t.accent).text_color(t.accent_foreground).font_semibold())
+      .when(!solid, (e) => e.text_color(t.muted).hover((s) => s.bg(t.hover)))
+      .cursor_pointer().tooltip(tooltip).on_click((_e, cx) => onClick(cx)).child(label);
+    const hide = (cx, fn) => { this.update = null; cx.notify(); cx.spawn(async () => { await fn(); }); };
+    const body = u.done
+      ? `Version ${u.latest} is installed. Open a new tab to use it.`
+      : u.busy ? `Installing version ${u.latest}…`
+        : u.kind === "link" ? `Version ${u.latest} is available (you have ${u.current}). This mod is a link to a folder: run "git pull" in ${u.target}.`
+          : `Version ${u.latest} is available. You have ${u.current}.`;
+    return v_flex().flex_none().gap(6).px(12).py(8).bg(t.raised).border_b(1).border_color(t.border).text_size(11)
+      .child(div().font_semibold().child(u.done ? "DB Explorer is up to date" : "A new version of DB Explorer"))
+      .child(div().text_color(t.muted).child(body))
+      .when(Boolean(u.error), (e) => e.child(div().text_color(t.ansi1).child(u.error)))
+      .when(!u.busy, (e) => e.child(h_flex().gap(4).flex_wrap()
+        .when(Boolean(u.done), (e) => e
+          .child(link("dbx-up-open", "Open a new tab", "Open DB Explorer again, with the new version", (cx) => { run("tab.new", { mod: "db-explorer", name: "DB Explorer" }); this.update = null; cx.notify(); }, true)))
+        .when(!u.done && u.kind !== "link", (e) => e
+          .child(link("dbx-up-install", "Update", `Download release ${u.latest} from GitHub and install it in place of ${u.current}`, (cx) => this.installUpdate(cx), true)))
+        .when(!u.done, (e) => e
+          .child(link("dbx-up-notes", "What's new", u.notes, () => { openLink(u.notes); }))
+          .child(link("dbx-up-skip", "Not now", `Say nothing until a version newer than ${u.latest}`, (cx) => hide(cx, () => skipVersion(u.latest))))
+          .child(link("dbx-up-off", "Stop checking", "No more checks for new versions. Delete data/db-explorer/updates.json to check again.", (cx) => hide(cx, stopChecking))))));
+  }
+
+  installUpdate(cx) {
+    const u = this.update;
+    if (!u || u.busy) return;
+    u.busy = true;
+    u.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await installVersion(u.latest);
+        u.done = true;
+        notify({ title: `DB Explorer ${u.latest} installed`, body: "Open a new DB Explorer tab to use it.", level: "success", timeout: 8000 });
+      } catch (e) {
+        u.error = `The update failed, nothing changed: ${messageOf(e)}`;
+      }
+      u.busy = false;
+      cx.notify();
+    });
   }
 
   // Docker talks to another machine: say so plainly, and ask before the first query.

@@ -74,7 +74,9 @@ that means.
 has root-level control of the computer: `docker inspect` shows every container's passwords in plain
 text, and `docker exec` opens a shell in any container. DB Explorer uses that access; it does not create
 it. It stores no passwords (the command names only the variable that holds one), opens no network port
-and sends nothing off the computer.
+and sends no data off the computer. Its only network request is the check for new versions (see
+[Update](#update)): once a day, `git ls-remote` reads the list of release tags from GitHub. To stop it,
+click **Stop checking**.
 
 **What it protects against.**
 
@@ -153,13 +155,28 @@ not reload tabs that are already open from a linked folder: open a new tab after
 
 ### Update
 
-Run `git pull` in your clone and copy the folder again (or, with a linked folder, open a new tab).
+DB Explorer tells you when a new version is available. Once a day at most, it reads the release tags
+of this repository from GitHub (`git ls-remote --tags`; nothing else is sent). When a release is newer
+than the version in your `mod.json`, a box at the top of the sidebar shows:
+
+- **Update** downloads that release (its tag only, with `git clone --depth 1`), checks that its
+  `mod.json` has the expected version and that `herdr-app check` passes, and then puts it in place of
+  the mod folder. If a step fails, the old folder stays. Then open a new DB Explorer tab.
+- **What's new** opens the release notes. [CHANGELOG.md](CHANGELOG.md) has all versions.
+- **Not now** says nothing more until a newer version.
+- **Stop checking** turns the check off. To turn it on again, delete
+  `~/.config/herdr-app/data/db-explorer/updates.json`.
+
+When the mod folder is a link to a clone, there is no **Update** button: run `git pull` in the clone
+and open a new tab.
+
+To update by hand: run `git pull` in your clone, copy the folder again, and open a new tab.
 
 ### Remove it
 
 Close its tabs and delete `~/.config/herdr-app/mods/db-explorer/`. Its data is in
 `~/.config/herdr-app/data/db-explorer/` (saved diagram layouts, allowed Docker connections, remembered
-sign-ins without passwords); delete that folder too. Remembered passwords are in your keyring:
+sign-ins without passwords, the last check for new versions); delete that folder too. Remembered passwords are in your keyring:
 `secret-tool clear service herdr-db-explorer`. If you merged `keys.json`, remove its two keys.
 
 ### Open a table directly
@@ -217,6 +234,7 @@ npm test        # node --test, no dependencies
 ```
 
 [RECIPE.md](RECIPE.md) is the brief to build this mod from scratch.
+[RELEASING.md](RELEASING.md) says how to release a new version.
 
 ## License
 
