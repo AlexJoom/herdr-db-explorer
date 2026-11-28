@@ -46,11 +46,19 @@ structure or an SQL editor for the picked table or database.
   or hovered table are 2px accent and drawn on top. A 6px dot marks the foreign key end, a 2×10px bar
   the referenced end.
 
-- **Diagram toolbar** (left to right): **Untangled** / **Clustered** / **Layered** (by default
-  Clustered for all tables, Untangled around one; picking All or Around goes back to that default), **All tables** / **Around <table>** with a **✕** that goes back to all tables (Esc does the same),
-  levels 1 / 2 / 3, zoom − / 37% / + / **Fit**, then "57 tables · 61 links · 14 crossings" (it shortens
-  when the pane is narrow; the tooltip shows it all) (or "Untangling… 40%"),
-  **Export** and **Load again**. Below 30% zoom the boxes show only their titles.
+- **Diagram toolbar**, 52px, controls on the bottom line. Each group has a 9.5px semibold dim label
+  above it, and each choice is a segmented control (joined buttons in one 24px rounded border, the
+  chosen one `selected` and semibold). Left to right: LAYOUT **Untangled** / **Clustered** /
+  **Layered** (by default Clustered for all tables, Untangled around one; picking All or Around goes
+  back to that default); SHOW **All tables** / **Around "<table>"** (the name in quotes); NEIGHBOUR LEVELS 1 / 2 / 3 (only
+  in Around; tooltips say what each level adds and how many tables it holds); ZOOM − /
+  37% / + / **Fit**; then "57 tables · 61 links · 14 crossings" (it shortens when the pane is narrow;
+  the tooltip shows it all and says what a crossing is) (or "Untangling… 40%"); **Reset positions**
+  (when tables are moved), **Export**, **Load again** and **?**. **?** opens a help card over the top
+  right of the canvas (470px, `popover`, as tall as the canvas allows, scrolls): what each option and
+  each mouse action does, and what the line ends mean; ✕ or Esc closes it (Esc closes the card first,
+  then clears the selection, then leaves Around). The `help: true` prop opens it. Below 30% zoom the
+  boxes show only their titles.
 
 ## How it behaves
 
@@ -157,7 +165,7 @@ structure or an SQL editor for the picked table or database.
   stale Space. `on_window_mouse_move` follows the pointer outside the canvas and
   `on_window_mouse_up` ends the drag. The wheel moves it, Shift+wheel sideways, Ctrl+wheel and pinch
   zoom around the pointer, the toolbar zoom around the middle. A drawing smaller than the canvas sits in
-  the middle. Esc in the Diagram tab, or the ✕ after **Around**, goes back to all tables.
+  the middle. Esc in the Diagram tab, or **All tables**, goes back to all tables.
 
 - Safety: before discovery, `sh -c` prints "context|host" (DOCKER_HOST wins over `docker context
   show` + `docker context inspect`); anything but `unix://` or `npipe://` is remote. A remote target

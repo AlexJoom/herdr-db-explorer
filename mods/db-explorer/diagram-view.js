@@ -15,6 +15,7 @@ const ZOOMS = [0.05, 0.08, 0.1, 0.15, 0.2, 0.25, 0.33, 0.4, 0.5, 0.6, 0.75, 0.9,
 const MIN_ZOOM = 0.05;
 const UNTANGLE_BUDGET = 15000;
 const ROWS_FROM_ZOOM = 0.3;
+const TOOLBAR_H = 52;
 
 // A short, stable key for a schema, so a finished drawing can be kept and reused.
 function schemaHash(tables, links) {
@@ -200,6 +201,14 @@ export class Diagram {
     cx.notify();
   }
 
+  // Esc: close the help card first. True when it was open.
+  closeHelp(cx) {
+    if (!this.help) return false;
+    this.help = false;
+    cx.notify();
+    return true;
+  }
+
   // Esc: drop the selection first. True when there was one.
   clearSelection(cx) {
     if (!this.selected().size) return false;
@@ -326,7 +335,7 @@ export class Diagram {
   area(view) {
     const size = view.size ?? { width: 1200, height: 800 };
     const zoom = settings().zoom || 1;
-    return { w: Math.max(200, size.width / zoom - 300), h: Math.max(200, size.height / zoom - 42 - 34 - 40) };
+    return { w: Math.max(200, size.width / zoom - 300), h: Math.max(200, size.height / zoom - 42 - 34 - TOOLBAR_H) };
   }
 
   // Zoom in or out until the whole diagram fits in the window.
@@ -381,46 +390,102 @@ export class Diagram {
     });
   }
 
+  // Groups of choices, each with a small label above it, so the bar reads as "Layout: …, Show: …".
   toolbar(view, t, info, focus) {
     const button = (id, label, tooltip, onClick, active = false) => div().id(id).h(24).px(8).flex_none().flex().items_center().rounded(5).text_size(11)
       .border_1().border_color(active ? t.accent : t.border).text_color(active ? t.foreground : t.muted).bg(active ? t.selected : t.background)
       .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(tooltip).on_click((_e, cx) => onClick(cx)).child(label);
+    // One choice out of several: joined buttons, the chosen one filled.
+    const segment = (items) => h_flex().h(24).flex_none().rounded(5).border_1().border_color(t.border).overflow_hidden()
+      .children(items.map((it, i) => div().id(it.id).h_full().px(8).flex().items_center().text_size(11)
+        .when(i > 0, (e) => e.border_l(1).border_color(t.border))
+        .bg(it.active ? t.selected : t.background).text_color(it.active ? t.foreground : t.muted).when(Boolean(it.active), (e) => e.font_semibold())
+        .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(it.tooltip).on_click((_e, cx) => it.onClick(cx)).child(it.label)));
+    const group = (label, control) => v_flex().flex_none().gap(3)
+      .child(div().text_size(9.5).font_semibold().text_color(t.dim).child(label))
+      .child(control);
     const mode = info?.mode;
     const focusLabel = focus ? view.sel.table.name : null;
     const res = info?.result;
     const status = info?.progress != null
       ? `${info.style === "clustered" ? "Clustering" : "Untangling"}…${info.progress < 0 ? "" : ` ${Math.round(info.progress * 100)}%`}`
       : res ? `${res.crossings ?? countCrossings(res.routes)} crossings${this.selected().size ? ` · ${this.selected().size} selected` : ""}` : "";
-    return h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(button("dbx-dg-untangled", "Untangled", "Tables placed so that lines cross as little as possible", (cx) => { this.style = "untangled"; this.cache = null; cx.notify(); }, info?.style === "untangled"))
-      .child(button("dbx-dg-clustered", "Clustered", "Tables with one link sit next to their neighbour; the rest is untangled", (cx) => { this.style = "clustered"; this.cache = null; cx.notify(); }, info?.style === "clustered"))
-      .child(button("dbx-dg-layered", "Layered", "The quick layered layout, referenced tables on the left", (cx) => { this.style = "layered"; this.cache = null; cx.notify(); }, info?.style === "layered"))
-      .child(div().w(10))
-      .child(button("dbx-dg-all", "All tables", "Draw every table of the database", (cx) => { this.mode = "all"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "all"))
-      .when(Boolean(focusLabel), (e) => e
-        .child(button("dbx-dg-around", `Around ${focusLabel.length > 18 ? `${focusLabel.slice(0, 17)}…` : focusLabel}`, "Draw this table and its neighbours; click a table in the diagram to move the centre there", (cx) => { this.mode = "around"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around"))
-        .when(mode === "around", (e) => e.child(button("dbx-dg-around-exit", "✕", "Back to all tables (Esc)", (cx) => this.exitAround(cx))))
-        .children([1, 2, 3].map((d) => {
-          const count = this.levelCount(focus, d);
-          return button(`dbx-dg-level-${d}`, String(d), `${d} level${d === 1 ? "" : "s"} of neighbours: ${count} tables`, (cx) => { this.mode = "around"; this.depth = d; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around" && this.depth === d);
-        })))
-      .child(div().w(10))
-      .child(button("dbx-dg-out", "−", "Zoom out (Ctrl+wheel or pinch)", (cx) => this.step(-1, cx)))
-      .child(button("dbx-dg-reset", `${Math.round(this.zoom * 100)}%`, "Back to 100%", (cx) => this.setZoom(1, cx)))
-      .child(button("dbx-dg-in", "+", "Zoom in", (cx) => this.step(1, cx)))
-      .child(button("dbx-dg-fit", "Fit", "Zoom in or out so the whole diagram fits", (cx) => this.fit(view, cx)))
-      .child(div().flex_1().min_w(0).flex().justify_end().text_size(11).text_color(t.muted)
-        .tooltip(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}` : "")
+    const setStyle = (style) => (cx) => { this.style = style; this.cache = null; cx.notify(); };
+    const setMode = (m, depth) => (cx) => { this.mode = m; if (depth) this.depth = depth; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); };
+    return h_flex().h(TOOLBAR_H).flex_none().px(10).pb(6).gap(14).items_end().border_b(1).border_color(t.border)
+      .child(group("LAYOUT", segment([
+        { id: "dbx-dg-untangled", label: "Untangled", tooltip: "Place the tables so that lines cross as little as possible", onClick: setStyle("untangled"), active: info?.style === "untangled" },
+        { id: "dbx-dg-clustered", label: "Clustered", tooltip: "Put each table with one link next to its neighbour, then untangle the rest. Good for all tables", onClick: setStyle("clustered"), active: info?.style === "clustered" },
+        { id: "dbx-dg-layered", label: "Layered", tooltip: "The quick layout: referenced tables on the left, in columns", onClick: setStyle("layered"), active: info?.style === "layered" },
+      ])))
+      .child(group("SHOW", segment([
+        { id: "dbx-dg-all", label: "All tables", tooltip: "Show every table of the database (Esc goes back here)", onClick: setMode("all"), active: mode === "all" },
+        ...(focusLabel ? [{ id: "dbx-dg-around", label: `Around "${focusLabel.length > 18 ? `${focusLabel.slice(0, 17)}…` : focusLabel}"`, tooltip: "Show this table and its neighbours. Click a table in the diagram to make it the centre", onClick: setMode("around"), active: mode === "around" }] : []),
+      ])))
+      .when(mode === "around", (e) => e.child(group("NEIGHBOUR LEVELS", segment([1, 2, 3].map((d) => {
+        const count = this.levelCount(focus, d);
+        const what = d === 1 ? "the tables linked to it" : d === 2 ? "also the tables linked to those" : "three steps out";
+        return { id: `dbx-dg-level-${d}`, label: String(d), tooltip: `${d} level${d === 1 ? "" : "s"}: ${what} (${count} tables)`, onClick: setMode("around", d), active: mode === "around" && this.depth === d };
+      })))))
+      .child(group("ZOOM", h_flex().gap(4)
+        .child(button("dbx-dg-out", "−", "Zoom out (Ctrl+wheel or pinch)", (cx) => this.step(-1, cx)))
+        .child(button("dbx-dg-reset", `${Math.round(this.zoom * 100)}%`, "The zoom now. Click to go back to 100%", (cx) => this.setZoom(1, cx)))
+        .child(button("dbx-dg-in", "+", "Zoom in", (cx) => this.step(1, cx)))
+        .child(button("dbx-dg-fit", "Fit", "Zoom in or out so the whole diagram fits", (cx) => this.fit(view, cx)))))
+      .child(div().flex_1().min_w(0).h(24).flex().items_center().justify_end().text_size(11).text_color(t.muted)
+        .tooltip(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}. A crossing is a place where two lines cross: fewer is easier to read.` : "")
         .child(div().truncate().child(info ? `${info.count} tables · ${info.linkCount} links · ${status}` : "")))
-      .when(Boolean(res?.moved), (e) => e.child(button("dbx-dg-reset-moves", "Reset positions", `Put the ${res.moved} moved table${res.moved === 1 ? "" : "s"} back where the layout drew ${res.moved === 1 ? "it" : "them"}`, (cx) => this.resetMoves(cx))))
-      .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
-      .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }));
+      .child(h_flex().flex_none().gap(4)
+        .when(Boolean(res?.moved), (e) => e.child(button("dbx-dg-reset-moves", "Reset positions", `Put the ${res.moved} moved table${res.moved === 1 ? "" : "s"} back where the layout drew ${res.moved === 1 ? "it" : "them"}`, (cx) => this.resetMoves(cx))))
+        .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
+        .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }))
+        .child(button("dbx-dg-help", "?", this.help ? "Close the help" : "What the options and the mouse do", (cx) => { this.help = !this.help; cx.notify(); }, this.help)));
   }
+
+  // The help card: each option of the bar and each mouse action, in a few words.
+  helpCard(view, t) {
+    const section = (title, rows) => v_flex().gap(4)
+      .child(div().text_size(10).font_semibold().text_color(t.dim).child(title))
+      .children(rows.map(([k, v]) => h_flex().gap(10).items_start().text_size(12)
+        .child(div().w(118).flex_none().font_semibold().text_color(t.foreground).child(k))
+        .child(div().flex_1().min_w(0).text_color(t.muted).child(v))));
+    return div().id("dbx-dg-helpcard").absolute().top(8).right(10).w(470).max_h(Math.max(200, this.area(view).h - 16)).overflow_y_scroll()
+      .rounded(10).border_1().border_color(t.border).bg(t.popover).p(16)
+      .child(v_flex().gap(14)
+        .child(h_flex().items_center()
+          .child(div().flex_1().text_size(14).font_semibold().child("How to use the diagram"))
+          .child(div().id("dbx-dg-help-close").px(6).rounded(5).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.help = false; cx.notify(); }).child("✕")))
+        .child(section("LAYOUT: HOW THE TABLES ARE PLACED", [
+          ["Untangled", "Lines cross as little as possible. Good around one table."],
+          ["Clustered", "Each table with one link sits next to its neighbour. Good for all tables."],
+          ["Layered", "The quick layout. Referenced tables are on the left."],
+        ]))
+        .child(section("SHOW: WHICH TABLES", [
+          ["All tables", "Every table of the database."],
+          ["Around <table>", "The table you picked, and its neighbours."],
+          ["Levels 1 · 2 · 3", "1: the tables linked to it. 2: also the tables linked to those. 3: one more step."],
+        ]))
+        .child(section("ZOOM", [
+          ["− 37% +", "Zoom out or in. Click the percentage to go back to 100%."],
+          ["Fit", "Show the whole diagram."],
+        ]))
+        .child(section("MOUSE AND KEYS", [
+          ["Click a table", "Open it. In Around, it becomes the centre."],
+          ["Drag a table", "Move it. Reset positions puts the tables back."],
+          ["Drag on empty space", "Select the tables in the box. Shift+click adds or removes one table."],
+          ["Space + drag", "Move the whole diagram. The wheel moves it too."],
+          ["Ctrl + wheel", "Zoom where the pointer is."],
+          ["Esc", "Clear the selection. Press again to show all tables."],
+        ]))
+        .child(div().text_size(11).text_color(t.dim).child("The line ends: a dot at the foreign key, a bar at the table it points to.")));
+  }
+
 
   render(view, t, cx) {
     const conn = view.conn(view.sel.connId);
     const focus = this.focusId(conn, view.sel);
-    const wrap = (body, info) => v_flex().flex_1().min_h(0).child(this.toolbar(view, t, info, focus)).child(body);
+    const wrap = (body, info) => v_flex().flex_1().min_h(0).child(this.toolbar(view, t, info, focus))
+      .child(div().relative().flex_1().min_h(0).child(body).when(Boolean(this.help), (e) => e.child(this.helpCard(view, t))));
     const center = (text, extra) => v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).text_color(t.dim).text_size(12).child(text).when(Boolean(extra), (e) => e.child(extra));
     if (this.error) return wrap(center(this.error));
     if (this.loading || !this.input) return wrap(center("Reading tables and foreign keys…"));

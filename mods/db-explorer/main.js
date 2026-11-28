@@ -347,6 +347,7 @@ export default class DbExplorer extends View {
             if (p.diagram) this.diagram.mode = p.diagram;
             if (p.layout) this.diagram.style = p.layout;
             if (p.depth) this.diagram.depth = Number(p.depth);
+            if (p.help) this.diagram.help = true;
             if (p.tab) this.showTab(p.tab, cx);
             if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }
           }
@@ -540,7 +541,7 @@ export default class DbExplorer extends View {
     const k = e.keystroke;
     if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
-      if (this.tab === "diagram" && (this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
+      if (this.tab === "diagram" && (this.diagram.closeHelp(cx) || this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
       const grid = this.activeGrid();
       if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
     }

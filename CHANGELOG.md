@@ -3,6 +3,14 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.5.1 (2026-11-28)
+
+- **A diagram toolbar you can read.** Each group has a label: Layout, Show, Neighbour levels and Zoom.
+  Each choice is one control with joined buttons. The tooltips say more.
+- **Help.** **?** opens a card that says what each option and each mouse action does. Esc closes it.
+- **Around "notifications"**: the table name is in quotes. The neighbour levels show only in Around.
+- The ✕ after **Around** is gone: **All tables** and Esc go back to all tables.
+
 ## 1.5.0 (2026-11-28)
 
 - **Hold Space and drag to move the diagram**, as in Figma. The pointer shows a hand while Space is
