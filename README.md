@@ -1,7 +1,7 @@
 # DB Explorer for Herdr
 
-> **Alpha.** It works on the databases it was tested with (MySQL 8.0 and 8.4, MariaDB 11,
-> PostgreSQL 17, in Docker and DDEV). Expect rough edges, and please report them.
+> Tested with MySQL 8.0 and 8.4, MariaDB 11 and PostgreSQL 17, in Docker and DDEV, on Linux.
+> Please report problems in the issues.
 
 ![DB Explorer: browse a table, run SQL, a refused DELETE, the database diagram](media/demo.gif)
 
@@ -25,9 +25,24 @@ your terminals and agents. You can also run SQL.
 - **Runs SQL.** An editor with syntax highlighting. Ctrl+Enter (or **Run**) runs the selection, or
   the statement under the cursor. Each database keeps its own SQL text. Results show up to 1,000 rows.
 - **Draws the database diagram.** Tables as boxes with their columns, keys and types; foreign keys as
-  lines with only horizontal and vertical segments. A referenced table sits left of the tables that
-  point to it. Draw all tables, or one table with its neighbours ("Around"). Zoom with the buttons,
-  Ctrl+wheel or a pinch; **Fit** shows the whole diagram. Click a table to put it in focus.
+  lines with only horizontal and vertical segments. Draw all tables, or one table with its neighbours
+  ("Around"). Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
+  the whole diagram fits, and runs by itself when a new drawing appears. Click a table to put it in focus.
+- **Untangles the diagram.** The default layout moves the tables until their lines cross as little as
+  possible: it counts the crossings of the lines as drawn and lowers them with a local search, then
+  orders the parallel lines in each gap. The toolbar shows the number of crossings. A schema whose
+  relationships form a planar graph gets none; for the others no layout can reach zero, and the search
+  finds a low count. It runs in Node.js or Bun when one is installed (fast, and the window stays free),
+  else in the app, for at most 15 seconds. Finished drawings are kept per schema in
+  `~/.config/herdr-app/data/db-explorer/layouts/`. **Layered** switches to the quick layered layout.
+- **Clusters the diagram.** **Clustered** puts every table that has only one neighbour right next to
+  that neighbour: lookups on its left, detail tables on its right, in the order of the rows their lines
+  start from, so these lines cannot cross. Then it untangles the remaining tables as clusters. It suits
+  whole schemas; for one table with its neighbours, **Untangled** is often more compact. By default
+  the diagram picks Clustered for all tables and Untangled around one table.
+- **Exports the diagram.** **Export** saves the whole diagram as SVG and as a PNG at up to twice its
+  size in `~/Pictures/DB Explorer/`. The PNG needs `rsvg-convert`, ImageMagick, Inkscape, or Chrome
+  or Chromium (run headless with its own profile).
 - **Is read-only by default.** Statements that change data run only after you switch on
   **Allow changes**. The server enforces read-only mode too
   (`SET SESSION TRANSACTION READ ONLY` for MySQL and MariaDB,
@@ -63,12 +78,31 @@ herdr-app do tab.new --mod db-explorer --name "wp_posts" \
 ```
 
 `tab` is `data`, `structure`, `sql` or `diagram`. `sql` puts a query in the editor and runs it.
+`diagram` is `all` or `around`, `layout` is `untangled`, `clustered` or `layered`, and
+`"export": true` saves the diagram once it is drawn.
+
+### Results on real schemas
+
+Crossings of the drawn lines, with the 15-second limit, in Node.js:
+
+| Schema | Tables | Links | Layered | Untangled | Clustered |
+|---|---|---|---|---|---|
+| Case management app | 57 | 61 | 613 | 20 | **4** |
+| Volunteer management app | 89 | 122 | 2,243 | 121 | **34** |
+| Volunteer management app, around one table | 37 | 36 | 370 | **0** | 7 |
+| Error tracker (mostly partitions) | 295 | 429 | 71,258 | 2,954 | **1,092** |
+
+In Clustered, a table with one link sits a median 43 px from its neighbour (Untangled: 165 to 542 px).
+The first, second and last graph are not planar, so no layout can draw them without crossings. By
+default the diagram uses Clustered for all tables and Untangled around one table.
 
 ## Limits
 
 - Only Docker containers on this computer. Databases on other servers are not supported yet.
 - MySQL and MariaDB show no column names for a query with no rows.
 - Values are cut at 500 characters in the table view.
+- PostgreSQL partitions show as separate tables, so a partitioned schema makes a crowded diagram.
+- A diagram of more than 120 tables is drawn only after you confirm it.
 - Each query starts a `docker exec`, so a query takes about half a second or more.
 
 ## Credits

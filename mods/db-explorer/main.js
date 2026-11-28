@@ -192,6 +192,8 @@ export default class DbExplorer extends View {
           if (table) {
             this.openedFromProps = true;
             this.openTable({ connId: conn.id, db, table }, cx);
+            if (p.diagram) this.diagram.mode = p.diagram;
+            if (p.layout) this.diagram.style = p.layout;
             if (p.tab) this.showTab(p.tab, cx);
             if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }
           }
@@ -675,7 +677,7 @@ export default class DbExplorer extends View {
         .child(this.tabs(t))
         .child(this.tab === "data" && this.sel.table ? this.dataView(t)
           : this.tab === "structure" && this.sel.table ? this.structureView(t)
-            : this.tab === "diagram" ? this.diagram.render(this, t)
+            : this.tab === "diagram" ? this.diagram.render(this, t, cx)
               : this.sqlView(t));
     return h_flex().id("dbx").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })

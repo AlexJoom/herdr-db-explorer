@@ -43,6 +43,11 @@ structure or an SQL editor for the picked table or database.
   or hovered table are 2px accent and drawn on top. A 6px dot marks the foreign key end, a 2×10px bar
   the referenced end.
 
+- **Diagram toolbar** (left to right): **Untangled** / **Clustered** / **Layered** (by default
+  Clustered for all tables, Untangled around one; picking All or Around goes back to that default), **All tables** / **Around <table>**,
+  zoom − / 37% / + / **Fit**, then "57 tables · 61 foreign keys · 14 crossings" (or "Untangling… 40%"),
+  **Export** and **Load again**. Below 30% zoom the boxes show only their titles.
+
 ## How it behaves
 
 - Discovery: `docker ps -aq` and `docker inspect`. An image counts as MySQL when it matches
@@ -73,7 +78,31 @@ structure or an SQL editor for the picked table or database.
   top box is at y = 0; each link leaves the child's left side at the foreign key row and enters the
   parent's right side at the referenced row, and each vertical segment gets its own track in its gap.
   Tables without foreign keys go in a grid below. Self references get a small loop on the right.
-  Ctrl+wheel and pinch zoom (25%–200%); a click on a box makes it the focus.
+  Ctrl+wheel and pinch zoom (5%–200%); a click on a box makes it the focus.
+- Untangle (`untangle.js`, run by `untangle-cli.mjs` in Node.js or Bun, else in the app in 60 ms
+  slices): state = columns of tables in order plus a preferred top y per table; boxes stack in their
+  column; a link uses one gap (the one with fewer boxes in the way), its vertical gets a track, and the
+  verticals of a gap are sorted by which order of each pair crosses less. Cost = 1000 × crossings of
+  drawn segments + 600 × lines through boxes + 400 × overlapping lines from different ports + 12 × bends
+  + 0.15 × length + max(width, 1.6 × height). Moves (70% on tables with a crossing): swap in a column,
+  move to a nearby column, swap across columns, line a link up straight, pull up, shift. Before the
+  search, a start column taller than 1.6 × √(area ÷ 1.6) is split into neighbouring columns. Simulated
+  annealing, 3 restarts with their own seeds, the step count fitted to a 15 s wall-clock budget, then a
+  pass that lifts each table as long as nothing gets worse. Results are files keyed by a hash of the
+  schema. Fit divides `on_size_change` sizes by `settings().zoom`.
+- Clustered (`cluster.js`): fold tables with one neighbour again and again (two tables left only with
+  each other: the one with more links stays). Each remaining table becomes a cluster: lookups left,
+  details right (a side more than 360 px taller than the other gives tables away), sorted by the row the
+  line starts from; more than 8 on a side go in up to 3 columns, outer columns first, whose rows become
+  free bands for the inner ones. Tables hanging on a row at or above the table's first row with an outer
+  link stack upwards, at or below its last such row downwards, the rest in between, skipping ±9 px bands
+  at those rows. The clusters go to the untangle search as boxes with fixed port rows, and their own
+  lines go with them as fixed segments, so the search counts crossings with them; lines between clusters
+  are extended from the cluster's edge to the table.
+- Export (`diagram-svg.js`): a light SVG with the title, boxes, PK/FK marks and lines; PNG through
+  rsvg-convert, magick, inkscape, then headless Chrome/Chromium with `--user-data-dir` in the mod's
+  data folder and an HTML page that scales the SVG (max 16000 px a side). Files go to
+  `$(xdg-user-dir PICTURES)/DB Explorer/<container>-<db>[-around-<table>]-<local time>.svg|png`.
 
 ## Built from
 

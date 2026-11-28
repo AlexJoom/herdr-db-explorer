@@ -22,6 +22,7 @@ const SWEEPS = 8;
 const boxRows = (t) => Math.min(t.columns.length, BOX.maxRows) + (t.columns.length > BOX.maxRows ? 1 : 0);
 
 export function boxSize(t) {
+  if (t.size) return { w: t.size.w, h: t.size.h }; // a cluster drawn as one box
   let chars = t.label.length + 4;
   for (const c of t.columns.slice(0, BOX.maxRows)) chars = Math.max(chars, c.name.length + (c.type ?? "").length + 6);
   return {
@@ -32,6 +33,7 @@ export function boxSize(t) {
 
 // The y of a column's row inside its box; a hidden column attaches to the header.
 export function rowY(t, column) {
+  if (t.ports && column in t.ports) return t.ports[column];
   const i = t.columns.findIndex((c) => c.name === column);
   if (i < 0 || i >= BOX.maxRows) return BOX.header / 2;
   return BOX.header + i * BOX.row + BOX.row / 2;
@@ -274,7 +276,7 @@ export function layout(tables, links) {
 
   const W = Math.max(0, ...boxes.map((b) => b.x + b.w), ...routes.flatMap((r) => r.points.map((p) => p[0])));
   const H = Math.max(0, ...boxes.map((b) => b.y + b.h), ...routes.flatMap((r) => r.points.map((p) => p[1])));
-  return { boxes, routes, width: W, height: H, tables: byId };
+  return { boxes, routes, width: W, height: H, tables: byId, columns: layers.map((ns) => ns.filter((n) => byId.has(n))) };
 }
 
 // Horizontal and vertical segments of a route, as rectangles of a given thickness.

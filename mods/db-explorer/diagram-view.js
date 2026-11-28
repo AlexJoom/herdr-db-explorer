@@ -1,13 +1,42 @@
 // The Diagram tab: tables as boxes, foreign keys as orthogonal lines. The layout is in diagram.js.
 import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { settings } from "herdr";
+import { appHome, checking, exec, home, notify, props, readTextFile, settings, writeTextFile } from "herdr";
 import * as L from "./logic.js";
 import { BOX, layout, neighbourhood, segments } from "./diagram.js";
+import { countCrossings, createUntangler } from "./untangle.js";
+import { createClusterer } from "./cluster.js";
+import { toSvg } from "./diagram-svg.js";
 
 const ALL_LIMIT = 120;
 const MARGIN = 40;
-const ZOOMS = [0.25, 0.33, 0.4, 0.5, 0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2];
+const ZOOMS = [0.05, 0.08, 0.1, 0.15, 0.2, 0.25, 0.33, 0.4, 0.5, 0.6, 0.75, 0.9, 1, 1.15, 1.3, 1.5, 1.75, 2];
+const MIN_ZOOM = 0.05;
+const UNTANGLE_BUDGET = 15000;
+const ROWS_FROM_ZOOM = 0.3;
+
+// A short, stable key for a schema, so a finished drawing can be kept and reused.
+function schemaHash(tables, links) {
+  const text = JSON.stringify([tables.map((t) => [t.id, t.columns.length]), links.map((l) => [l.from, l.fromColumn, l.to, l.toColumn])]);
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(36);
+}
+
+// Finished drawings are files, so every tab (whatever its props) finds them.
+const cacheDir = () => `${appHome()}/data/db-explorer/layouts`;
+const saved = {
+  async get(key) {
+    try { const text = await readTextFile(`${cacheDir()}/${key}.json`); return text ? JSON.parse(text) : null; } catch { return null; }
+  },
+  async set(key, value) {
+    try {
+      await exec("mkdir", ["-p", cacheDir()]);
+      const path = `${cacheDir()}/${key}.json`;
+      await writeTextFile(path, JSON.stringify(value), await readTextFile(path).catch(() => null));
+    } catch { /* a cache is a convenience */ }
+  },
+};
 
 export class Diagram {
   constructor() {
@@ -19,6 +48,10 @@ export class Diagram {
     this.mode = "auto"; // auto | all | around
     this.hover = null;
     this.cache = null;
+    this.style = "auto"; // auto | untangled | clustered | layered; auto: clustered for all tables, untangled around one
+    this.jobs = new Map(); // cache key → running search
+    this.done = new Map(); // cache key → finished drawing
+    this.fitPending = true;
   }
 
   // Loads the columns and foreign keys of a database once; `run` executes SQL there.
@@ -57,21 +90,104 @@ export class Diagram {
     return "all";
   }
 
-  // The layout is cached for the same tables and links.
-  computed(focus) {
+  // The drawing for the current tables, style and focus. Untangling runs in the background;
+  // until it ends, the layered drawing shows.
+  // The layout style in use: the chosen one, or for "auto" the one that suits the drawing best.
+  styleFor(mode) {
+    return this.style !== "auto" ? this.style : mode === "around" ? "untangled" : "clustered";
+  }
+
+  computed(focus, cx) {
     const mode = this.effectiveMode(focus);
-    const cacheKey = `${mode}|${mode === "around" ? focus : ""}`;
-    if (this.cache?.key === cacheKey) return this.cache;
+    const style = this.styleFor(mode);
+    const set = `${this.key}|${mode}|${mode === "around" ? focus : ""}`;
+    const cacheKey = `${set}|${style}`;
+    const run = `${set}|${style}`;
+    const job = this.jobs.get(run);
+    const finished = this.done.get(run);
+    if (this.cache?.key === cacheKey && !(style !== "layered" && finished && this.cache.result !== finished.result)) {
+      if (job) this.cache.progress = job.progress;
+      return this.cache;
+    }
     const { ids, links } = mode === "around" ? neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus) : { ids: null, links: this.input.links };
     const tables = ids ? this.input.tables.filter((t) => ids.has(t.id)) : this.input.tables;
     const tooMany = mode === "all" && tables.length > ALL_LIMIT && !this.forceAll;
-    const result = tooMany ? null : layout(tables, links);
-    this.cache = { key: cacheKey, mode, result, tooMany, count: tables.length, linkCount: links.length };
+    let result = null;
+    let progress = null;
+    if (!tooMany) {
+      const layered = this.layeredFor(set, tables, links);
+      result = layered;
+      if (style !== "layered") {
+        const hash = `${style}-${schemaHash(tables, links)}`;
+        if (finished) result = finished.result;
+        else { this.untangle(run, hash, tables, links, cx); progress = this.jobs.get(run)?.progress ?? -1; }
+      }
+    }
+    if (this.cache?.result !== result) this.fitPending = true;
+    this.cache = { key: cacheKey, mode, style, result, tooMany, count: tables.length, linkCount: links.length, progress };
     return this.cache;
   }
 
+  layeredFor(set, tables, links) {
+    this.layered ??= new Map();
+    if (!this.layered.has(set)) {
+      const res = layout(tables, links);
+      res.crossings = countCrossings(res.routes);
+      this.layered.set(set, res);
+    }
+    return this.layered.get(set);
+  }
+
+  async restore(hash, tables) {
+    const s = await saved.get(hash);
+    if (!s) return null;
+    const byId = new Map(tables.map((t) => [t.id, t]));
+    if (!s.boxes.every((b) => byId.has(b.id))) return null;
+    return { ...s, tables: byId };
+  }
+
+  untangle(set, hash, tables, links, cx) {
+    if (this.jobs.has(set) || checking()) return;
+    const style = set.slice(set.lastIndexOf("|") + 1);
+    const base = set.slice(0, set.lastIndexOf("|"));
+    const job = { progress: -1, started: Date.now(), crossings: null, start: this.layered.get(base)?.crossings ?? null, tables: tables.length, style };
+    this.jobs.set(set, job);
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      const byId = new Map(tables.map((t) => [t.id, t]));
+      // A drawing saved before; else a separate JavaScript runtime, which is faster and leaves the window
+      // alone; the window's own runtime is the fallback.
+      const restored = await this.restore(hash, tables);
+      if (restored) {
+        this.done.set(set, { result: restored });
+        this.jobs.delete(set);
+        cx.notify();
+        return;
+      }
+      let result = await untangleOutside(tables, links, job, cx, style).catch(() => null);
+      if (!result) {
+        job.progress = 0;
+        const u = (style === "clustered" ? createClusterer : createUntangler)(tables, links, { budget: UNTANGLE_BUDGET });
+        job.start ??= u.startCrossings;
+        let shown = Date.now();
+        while (!u.done) {
+          job.progress = u.step(60);
+          job.crossings = u.crossings;
+          await cx.sleep(0);
+          if (Date.now() - shown > 500) { shown = Date.now(); cx.notify(); }
+        }
+        result = u.result();
+      }
+      result.tables = byId;
+      this.done.set(set, { result });
+      saved.set(hash, { boxes: result.boxes, routes: result.routes, width: result.width, height: result.height, crossings: result.crossings });
+      this.jobs.delete(set);
+      cx.notify();
+    });
+  }
+
   setZoom(z, cx) {
-    this.zoom = Math.min(2, Math.max(0.25, Math.round(z * 100) / 100));
+    this.zoom = Math.min(2, Math.max(MIN_ZOOM, Math.round(z * 1000) / 1000));
     cx.notify();
   }
 
@@ -81,16 +197,60 @@ export class Diagram {
     this.setZoom(next, cx);
   }
 
+  // The canvas size in the px a mod writes: on_size_change reports window px, so divide by the app zoom.
   area(view) {
     const size = view.size ?? { width: 1200, height: 800 };
-    return { w: Math.max(200, size.width - 300), h: Math.max(200, size.height - 42 - 34 - 40) };
+    const zoom = settings().zoom || 1;
+    return { w: Math.max(200, size.width / zoom - 300), h: Math.max(200, size.height / zoom - 42 - 34 - 40) };
+  }
+
+  // Zoom in or out until the whole diagram fits in the window.
+  fitZoom(view, res) {
+    const a = this.area(view);
+    return Math.min(2, Math.max(MIN_ZOOM, Math.min((a.w - 20) / (res.width + MARGIN * 2), (a.h - 20) / (res.height + MARGIN * 2))));
   }
 
   fit(view, cx) {
     const res = this.cache?.result;
     if (!res) return;
-    const a = this.area(view);
-    this.setZoom(Math.min(1, (a.w - 20) / (res.width + MARGIN * 2), (a.h - 20) / (res.height + MARGIN * 2)), cx);
+    this.setZoom(this.fitZoom(view, res), cx);
+  }
+
+  // One SVG of the whole diagram, and a PNG when a converter is on the computer.
+  exportImage(view, cx) {
+    const res = this.cache?.result;
+    if (!res || checking()) return;
+    const conn = view.conn(view.sel.connId);
+    const focus = this.focusId(conn, view.sel);
+    const around = this.cache.mode === "around" && focus ? `-around-${focus}` : "";
+    const d = new Date();
+    const two = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
+    const name = `${conn.id}-${view.sel.db}${around}-${stamp}`.replace(/[^A-Za-z0-9._-]+/g, "_");
+    const title = `${conn.project ? `${conn.project} · ` : ""}${conn.id} · ${view.sel.db}${around ? ` · around ${focus}` : ""} · ${this.cache.count} tables`;
+    this.exporting = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const { svg, width, height } = toSvg(res, { focus, title });
+        const work = `${appHome()}/data/db-explorer`;
+        await exec("mkdir", ["-p", work]);
+        const svgTmp = `${work}/export.svg`;
+        await writeTextFile(svgTmp, svg, await readTextFile(svgTmp));
+        const pictures = (await exec("sh", ["-c", 'd=$(xdg-user-dir PICTURES 2>/dev/null); [ -d "$d" ] || d="$HOME/Pictures"; [ -d "$d" ] || d="$HOME"; printf %s "$d"'])).stdout.trim() || home();
+        const dir = `${pictures}/DB Explorer`;
+        await exec("mkdir", ["-p", dir]);
+        const svgOut = `${dir}/${name}.svg`;
+        await exec("cp", [svgTmp, svgOut]);
+        const pngOut = `${dir}/${name}.png`;
+        const ok = await toPng(work, svgTmp, pngOut, width, height);
+        notify({ title: "Diagram exported", body: ok ? `${pngOut}\n${svgOut}` : `${svgOut}\nNo PNG converter found (rsvg-convert, ImageMagick, Inkscape or Chrome).`, level: "success", timeout: 8000 });
+      } catch (e) {
+        notify({ title: "Export failed", body: String(e?.message ?? e), level: "error", timeout: 8000 });
+      }
+      this.exporting = false;
+      cx.notify();
+    });
   }
 
   toolbar(view, t, info, focus) {
@@ -99,20 +259,29 @@ export class Diagram {
       .cursor_pointer().hover((s) => s.bg(t.hover)).tooltip(tooltip).on_click((_e, cx) => onClick(cx)).child(label);
     const mode = info?.mode;
     const focusLabel = focus ? view.sel.table.name : null;
+    const res = info?.result;
+    const status = info?.progress != null
+      ? `${info.style === "clustered" ? "Clustering" : "Untangling"}…${info.progress < 0 ? "" : ` ${Math.round(info.progress * 100)}%`}`
+      : res ? `${res.crossings ?? countCrossings(res.routes)} crossings` : "";
     return h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(button("dbx-dg-all", "All tables", "Draw every table of the database", (cx) => { this.mode = "all"; this.cache = null; cx.notify(); }, mode === "all"))
-      .when(Boolean(focusLabel), (e) => e.child(button("dbx-dg-around", `Around ${focusLabel}`, "Draw this table and the tables it links to", (cx) => { this.mode = "around"; this.cache = null; cx.notify(); }, mode === "around")))
+      .child(button("dbx-dg-untangled", "Untangled", "Tables placed so that lines cross as little as possible", (cx) => { this.style = "untangled"; this.cache = null; cx.notify(); }, info?.style === "untangled"))
+      .child(button("dbx-dg-clustered", "Clustered", "Tables with one link sit next to their neighbour; the rest is untangled", (cx) => { this.style = "clustered"; this.cache = null; cx.notify(); }, info?.style === "clustered"))
+      .child(button("dbx-dg-layered", "Layered", "The quick layered layout, referenced tables on the left", (cx) => { this.style = "layered"; this.cache = null; cx.notify(); }, info?.style === "layered"))
+      .child(div().w(10))
+      .child(button("dbx-dg-all", "All tables", "Draw every table of the database", (cx) => { this.mode = "all"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "all"))
+      .when(Boolean(focusLabel), (e) => e.child(button("dbx-dg-around", `Around ${focusLabel}`, "Draw this table and the tables it links to", (cx) => { this.mode = "around"; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); }, mode === "around")))
       .child(div().w(10))
       .child(button("dbx-dg-out", "−", "Zoom out (Ctrl+wheel or pinch)", (cx) => this.step(-1, cx)))
       .child(button("dbx-dg-reset", `${Math.round(this.zoom * 100)}%`, "Back to 100%", (cx) => this.setZoom(1, cx)))
       .child(button("dbx-dg-in", "+", "Zoom in", (cx) => this.step(1, cx)))
-      .child(button("dbx-dg-fit", "Fit", "Fit the diagram in the window", (cx) => this.fit(view, cx)))
+      .child(button("dbx-dg-fit", "Fit", "Zoom in or out so the whole diagram fits", (cx) => this.fit(view, cx)))
       .child(div().flex_1())
-      .child(div().text_size(11).text_color(t.muted).child(info ? `${info.count} tables · ${info.linkCount} foreign keys` : ""))
+      .child(div().text_size(11).text_color(t.muted).child(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}` : ""))
+      .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
       .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }));
   }
 
-  render(view, t) {
+  render(view, t, cx) {
     const conn = view.conn(view.sel.connId);
     const focus = this.focusId(conn, view.sel);
     const wrap = (body, info) => v_flex().flex_1().min_h(0).child(this.toolbar(view, t, info, focus)).child(body);
@@ -120,7 +289,7 @@ export class Diagram {
     if (this.error) return wrap(center(this.error));
     if (this.loading || !this.input) return wrap(center("Reading tables and foreign keys…"));
     if (!this.input.tables.length) return wrap(center("This database has no tables."));
-    const info = this.computed(focus);
+    const info = this.computed(focus, cx);
     if (info.tooMany) {
       return wrap(center(`This database has ${info.count} tables. A diagram of all of them is slow to draw and hard to read.`,
         h_flex().gap(8)
@@ -128,11 +297,63 @@ export class Diagram {
             .on_click((_e, cx) => { this.forceAll = true; this.cache = null; cx.notify(); }).child(`Draw all ${info.count} tables`))
           .child(div().text_size(11).child("or pick a table and use \"Around\"."))), info);
     }
+    // props.export: save the finished drawing once, for scripts that want a picture.
+    if (props()?.export && !this.autoExported && info.result && info.progress == null) {
+      this.autoExported = true;
+      cx.spawn(async (cx) => { await cx.sleep(0); this.exportImage(view, cx); });
+    }
+    const job = info.progress != null ? this.jobs.get(`${this.key}|${info.mode}|${info.mode === "around" ? focus : ""}|${info.style}`) : null;
+    if (job) return wrap(div().relative().flex_none().child(div().opacity(0.22).child(this.canvas(view, t, conn, info.result, focus))).child(this.working(view, t, job)), info);
     return wrap(this.canvas(view, t, conn, info.result, focus), info);
   }
 
+  // The card in front of the drawing while the tables are reorganised: a small scene of tables
+  // trading places, the crossings found so far, progress and time. Native loops, no redraw timer.
+  working(view, t, job) {
+    const a = this.area(view);
+    const W = 380;
+    const box = (x, y, accent = false) => div().absolute().left(x).top(y).w(34).h(22).rounded(4).border_1()
+      .border_color(accent ? t.accent : t.input).bg(t.surface)
+      .child(div().h(6).rounded_t(3).bg(accent ? t.accent : t.raised));
+    const line = (x, y, w, h, color = t.input) => div().absolute().left(x).top(y).w(w).h(h).bg(color);
+    // Two tables on the right swap places again and again; their links follow them.
+    const swapA = { from: 6, to: 52, period: 2400, easing: "ease-in-out" };
+    const swapB = { from: 52, to: 6, period: 2400, easing: "ease-in-out" };
+    const scene = div().relative().w(200).h(80).flex_none()
+      .child(box(8, 6)).child(box(8, 52))
+      .child(line(42, 16, 54, 2)).child(line(42, 62, 54, 2))
+      .child(line(96, 16, 2, 48))
+      .child(line(98, 16, 2, 2, t.accent).loop("top", { from: 16, to: 62, period: 2400 }))
+      .child(div().absolute().left(98).w(58).h(2).bg(t.accent).loop("top", { ...swapA, from: 17, to: 63 }))
+      .child(div().absolute().left(98).w(58).h(2).bg(t.input).loop("top", { ...swapB, from: 63, to: 17 }))
+      .child(box(156, 6, true).loop("top", swapA))
+      .child(box(156, 52).loop("top", swapB));
+    const elapsed = Math.round((Date.now() - job.started) / 1000);
+    const pct = job.progress >= 0 ? Math.round(job.progress * 100) : null;
+    const numbers = job.crossings != null && job.start != null
+      ? `${job.start} → ${job.crossings} crossings`
+      : job.start != null ? `${job.start} crossings to remove` : "Counting crossings…";
+    return div().absolute().left(Math.max(0, (a.w - W) / 2)).top(Math.max(16, a.h / 2 - 130)).w(W)
+      .rounded(12).border_1().border_color(t.border).bg(t.popover).p(22)
+      .child(v_flex().gap(14).items_center()
+        .child(scene)
+        .child(v_flex().gap(4).items_center()
+          .child(div().text_size(14).font_semibold().text_color(t.foreground).child("Reorganising the tables"))
+          .child(div().text_size(12).text_color(t.muted).child(job.style === "clustered"
+            ? `Placing ${job.tables} tables next to their neighbours, with few crossings.`
+            : `Moving ${job.tables} tables so their lines cross as little as possible.`)))
+        .child(div().text_size(18).font_semibold().text_color(t.foreground).child(numbers))
+        .child(div().w(W - 44).h(4).rounded(2).bg(t.raised).overflow_hidden()
+          .child(pct == null
+            ? div().h_full().w(80).rounded(2).bg(t.accent).loop("left", { from: -80, to: W - 44, period: 1600, easing: "linear" })
+            : div().h_full().rounded(2).bg(t.accent).w(Math.max(4, (W - 44) * job.progress)).transition("width", { duration: 400, easing: "ease-out" })))
+        .child(div().text_size(11).text_color(t.dim).child(`${pct == null ? "Starting" : `${pct}%`} · ${elapsed} s of at most ${Math.round(UNTANGLE_BUDGET / 1000)} s · the quick layout shows behind`)));
+  }
+
   canvas(view, t, conn, res, focus) {
+    if (this.fitPending) { this.fitPending = false; this.zoom = this.fitZoom(view, res); }
     const z = this.zoom;
+    const rows = z >= ROWS_FROM_ZOOM;
     const mono = settings().font_family ?? "JetBrains Mono";
     const X = (v) => (v + MARGIN) * z;
     const hot = new Set([this.hover, focus].filter(Boolean));
@@ -165,11 +386,11 @@ export class Diagram {
         .on_click((_e, cx) => view.openFromDiagram(tb, cx))
         .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
           .child(div().truncate().font_semibold().text_size(12 * z).child(tb.label)))
-        .children(shown.map((c) => h_flex().h(BOX.row * z).flex_none().px(BOX.padX * z).gap(6 * z).items_center().font_family(mono).text_size(10.5 * z)
+        .children((rows ? shown : []).map((c) => h_flex().h(BOX.row * z).flex_none().px(BOX.padX * z).gap(6 * z).items_center().font_family(mono).text_size(10.5 * z)
           .child(div().w(18 * z).flex_none().text_size(8.5 * z).text_color(c.key === "PRI" ? t.ansi3 : c.fk ? t.ansi5 : t.dim).child(c.key === "PRI" ? "PK" : c.fk ? "FK" : ""))
           .child(div().flex_1().min_w(0).truncate().text_color(c.key === "PRI" ? t.foreground : t.foreground).when(c.key === "PRI", (e) => e.font_semibold()).child(c.name))
           .child(div().flex_none().text_color(t.dim).child(c.type.length > 16 ? `${c.type.slice(0, 15)}…` : c.type))))
-        .when(more > 0, (e) => e.child(div().h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim).child(`… ${more} more columns`)));
+        .when(rows && more > 0, (e) => e.child(div().h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim).child(`… ${more} more columns`)));
     });
     const a = this.area(view);
     return div().id("dbx-diagram").w(a.w).h(a.h).flex_none().overflow_scrollbar().bg(t.canvas)
@@ -181,5 +402,81 @@ export class Diagram {
       .on_pinch((e, cx) => { this.setZoom(this.zoom * (1 + e.delta), cx); cx.stop_propagation(); })
       .child(div().relative().w((res.width + MARGIN * 2) * z).h((res.height + MARGIN * 2) * z)
         .children(lines).children(boxes).children(hotLines));
+  }
+}
+
+// Converters, in order of preference. Chrome runs with its own profile, so it never touches a running browser.
+async function toPng(work, svg, png, width, height) {
+  const scale = Math.min(2, 16000 / Math.max(width, height));
+  const tries = [
+    ["rsvg-convert", ["-z", String(scale), "-o", png, svg]],
+    ["magick", ["-density", String(Math.round(96 * scale)), svg, png]],
+    ["inkscape", [svg, "--export-type=png", `--export-filename=${png}`, `--export-dpi=${Math.round(96 * scale)}`]],
+  ];
+  for (const [cmd, args] of tries) {
+    const r = await exec(cmd, args, { timeout: 120000 }).catch(() => null);
+    if (r && r.code === 0) return true;
+  }
+  const w = Math.ceil(width * scale);
+  const h = Math.ceil(height * scale);
+  const html = `${work}/export.html`;
+  await writeTextFile(html, `<html><body style="margin:0"><img src="export.svg" style="display:block;width:${w}px;height:${h}px"></body></html>`, await readTextFile(html));
+  for (const cmd of ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]) {
+    const r = await exec(cmd, ["--headless=new", "--disable-gpu", "--hide-scrollbars", `--user-data-dir=${work}/chrome`, `--window-size=${w},${h}`, `--screenshot=${png}`, `file://${html}`], { timeout: 180000 }).catch(() => null);
+    if (r && r.code === 0) return true;
+  }
+  return false;
+}
+
+let runtime; // the path of node or bun, found once
+
+async function findRuntime() {
+  if (runtime !== undefined) return runtime;
+  runtime = null;
+  const probes = [
+    ["sh", ["-c", "command -v node || command -v bun"]],
+    ["sh", ["-c", 'exec "${SHELL:-sh}" -ilc "command -v node || command -v bun" 2>/dev/null']],
+  ];
+  for (const [cmd, args] of probes) {
+    const r = await exec(cmd, args, { timeout: 15000 }).catch(() => null);
+    const path = r?.stdout.trim().split("\n").filter((l) => l.startsWith("/")).pop();
+    if (path) { runtime = path; break; }
+  }
+  return runtime;
+}
+
+async function untangleOutside(tables, links, job, cx, style) {
+  const bin = await findRuntime();
+  if (!bin) return null;
+  const work = `${appHome()}/data/db-explorer`;
+  await exec("mkdir", ["-p", work]);
+  const id = Math.random().toString(36).slice(2, 8);
+  const file = `${work}/untangle-${id}.json`;
+  const progress = `${work}/untangle-${id}.progress.json`;
+  await writeTextFile(file, JSON.stringify({ tables, links }), null);
+  const cli = `${appHome()}/mods/db-explorer/untangle-cli.mjs`;
+  // Read the progress the other process writes, until it ends.
+  let running = true;
+  cx.spawn(async (cx) => {
+    while (running) {
+      await cx.sleep(400);
+      const text = await readTextFile(progress).catch(() => null);
+      if (!running) break;
+      try {
+        const p = JSON.parse(text);
+        job.progress = p.progress;
+        job.crossings = p.crossings;
+        job.start ??= p.start;
+      } catch { /* not written yet */ }
+      cx.notify();
+    }
+  });
+  try {
+    const r = await exec(bin, [cli, file, String(UNTANGLE_BUDGET), progress, style], { timeout: UNTANGLE_BUDGET * 4 + 30000 });
+    if (r.code !== 0) return null;
+    return JSON.parse(r.stdout);
+  } finally {
+    running = false;
+    await exec("rm", ["-f", file, progress]).catch(() => {});
   }
 }
