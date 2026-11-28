@@ -112,6 +112,19 @@ structure or an SQL editor for the picked table or database.
   data folder and an HTML page that scales the SVG (max 16000 px a side). Files go to
   `$(xdg-user-dir PICTURES)/DB Explorer/<container>-<db>[-around-<table>]-<local time>.svg|png`.
 
+- Safety: before discovery, `sh -c` prints "context|host" (DOCKER_HOST wins over `docker context
+  show` + `docker context inspect`); anything but `unix://` or `npipe://` is remote. A remote target
+  shows a red banner under the sidebar header ("Docker talks to "<name>", not to this computer", the
+  host, **Allow this connection** / **Forget**) and every query refuses until it is allowed; allowed
+  keys live in `data/db-explorer/allowed-docker.json`. `looksLikeProduction` checks the name and
+  project for prod/production/prd/live as a word, labels with env/stage/tier in the key, and APP_ENV,
+  NODE_ENV, RAILS_ENV, DJANGO_ENV, ENVIRONMENT, ENV, STAGE, SPRING_PROFILES_ACTIVE,
+  ASPNETCORE_ENVIRONMENT; such a container gets a red "prod" badge and a red line "Looks like
+  production. Click to connect (read-only)." before its databases load. `authOf` adds `read` (the
+  application user: MYSQL_USER/MARIADB_USER with its password variable, DDEV db/db); reads use it,
+  root only with Allow changes. Application users run `mysql --no-defaults --protocol=TCP -h127.0.0.1`,
+  because DDEV's `~/.my.cnf` holds root's password and beats MYSQL_PWD.
+
 ## Built from
 
 - `main.js`: the view. `v_virtual_list` for the sidebar and both grids (clicks through

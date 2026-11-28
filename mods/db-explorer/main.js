@@ -2,7 +2,7 @@
 // The sidebar layout and the table grid follow herdr-postgres by Thies Edeling (MIT).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
-import { checking, exec, notify, props, settings, theme } from "herdr";
+import { appHome, checking, exec, notify, props, readTextFile, settings, theme, writeTextFile } from "herdr";
 import * as L from "./logic.js";
 import { Diagram } from "./diagram-view.js";
 
@@ -24,7 +24,14 @@ async function docker(args, timeout = 60000) {
   return r;
 }
 
+// Safety gates every query passes: a remote Docker connection must be allowed first, and a
+// container that looks like production must be confirmed in this session.
+const gate = { blocked: null };
+const allowedFile = () => `${appHome()}/data/db-explorer/allowed-docker.json`;
+
 async function runSql(conn, database, sql, options) {
+  if (gate.blocked) throw new Error(gate.blocked);
+  if (conn.production && !conn.confirmed) throw new Error("This container looks like production. Confirm it in the sidebar first.");
   const r = await docker(L.dockerArgs(conn, database, sql, options));
   const err = L.errorText(r.stderr);
   if (err) throw new Error(err);
@@ -73,7 +80,7 @@ export default class DbExplorer extends View {
     this.editor.on("focus", (_e, cx) => { this.typing.editor = true; cx.notify(); });
     this.editor.on("blur", (_e, cx) => { this.typing.editor = false; cx.notify(); });
 
-    this.discover(cx);
+    if (!checking()) this.discover(cx);
   }
 
   input(name, placeholder, { change, submit }) {
@@ -91,6 +98,13 @@ export default class DbExplorer extends View {
     this.discovering = true;
     cx.spawn(async (cx) => {
       try {
+        // Where docker talks to. A server, not this computer, needs a yes before any query.
+        const target = checking() ? null : await exec("sh", ["-c", L.DOCKER_TARGET_SCRIPT], { timeout: 15000 }).catch(() => null);
+        this.target = L.parseDockerTarget(target?.stdout ?? "");
+        const allowed = JSON.parse((await readTextFile(allowedFile()).catch(() => null)) || "[]");
+        this.target.allowed = !this.target.remote || allowed.includes(this.target.key);
+        gate.blocked = this.target.allowed ? null
+          : `Docker talks to "${this.target.name}" (${this.target.host}), not to this computer. Allow it in the sidebar first.`;
         const ids = (await docker(["ps", "-aq"], 20000)).stdout.split(/\s+/).filter(Boolean);
         const inspect = ids.length ? (await docker(["inspect", ...ids], 20000)).stdout : "[]";
         this.conns = L.parseContainers(inspect);
@@ -124,8 +138,47 @@ export default class DbExplorer extends View {
     const cs = this.open[conn.id];
     if (cs) { cs.expanded = !cs.expanded; cx.notify(); return; }
     this.open[conn.id] = { expanded: true, dbs: {} };
+    if (conn.running && (!conn.production || conn.confirmed)) this.loadDatabases(conn, cx);
+    cx.notify();
+  }
+
+  confirmProduction(conn, cx) {
+    conn.confirmed = true;
     if (conn.running) this.loadDatabases(conn, cx);
     cx.notify();
+  }
+
+  // Remembers a remote Docker connection as allowed, in the mod's data folder.
+  allowTarget(cx) {
+    const key = this.target?.key;
+    if (!key) return;
+    cx.spawn(async (cx) => {
+      try {
+        await exec("mkdir", ["-p", `${appHome()}/data/db-explorer`]);
+        const old = await readTextFile(allowedFile()).catch(() => null);
+        const list = JSON.parse(old || "[]");
+        if (!list.includes(key)) list.push(key);
+        await writeTextFile(allowedFile(), JSON.stringify(list, null, 2), old);
+        this.target.allowed = true;
+        gate.blocked = null;
+        for (const conn of this.conns) if (this.open[conn.id]?.expanded && conn.running) this.loadDatabases(conn, cx);
+      } catch (e) {
+        notify({ title: "Could not save", body: messageOf(e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  forgetTarget(cx) {
+    const key = this.target?.key;
+    cx.spawn(async (cx) => {
+      const old = await readTextFile(allowedFile()).catch(() => null);
+      const list = JSON.parse(old || "[]").filter((k) => k !== key);
+      await writeTextFile(allowedFile(), JSON.stringify(list, null, 2), old).catch(() => {});
+      this.target.allowed = false;
+      gate.blocked = `Docker talks to "${this.target.name}" (${this.target.host}), not to this computer. Allow it in the sidebar first.`;
+      cx.notify();
+    });
   }
 
   loadDatabases(conn, cx) {
@@ -388,6 +441,7 @@ export default class DbExplorer extends View {
     else if (row.kind === "db") this.toggleDb(row.conn, row.db, cx);
     else if (row.kind === "table") this.openTable({ connId: row.conn.id, db: row.db, table: row.table }, cx);
     else if (row.kind === "start") this.startContainer(row.conn, cx);
+    else if (row.kind === "confirm") this.confirmProduction(row.conn, cx);
   }
 
   copy(text, cx) {
@@ -427,10 +481,10 @@ export default class DbExplorer extends View {
       return base.pl(8).pt(4).child(div().flex_none().text_size(10).font_semibold().text_color(t.dim).child(row.project.toUpperCase()))
         .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(L.shortFolder(row.folder)));
     }
-    if (row.kind === "note" || row.kind === "start") {
-      const color = row.kind === "start" ? t.accent : row.tone === "error" ? t.ansi1 : t.dim;
+    if (row.kind === "note" || row.kind === "start" || row.kind === "confirm") {
+      const color = row.kind === "start" ? t.accent : row.kind === "confirm" ? t.ansi1 : row.tone === "error" ? t.ansi1 : t.dim;
       return base.pl(14 + row.depth * 14).text_size(11).text_color(color).tooltip(row.text)
-        .when(row.kind === "start", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .when(row.kind === "start" || row.kind === "confirm", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
         .child(div().min_w(0).truncate().child(row.text));
     }
     if (row.kind === "conn") {
@@ -439,7 +493,9 @@ export default class DbExplorer extends View {
         .when(sel?.connId === c.id && !sel?.db, (e) => e.bg(t.selected))
         .child(chevron(row.expanded))
         .child(div().w(7).h(7).flex_none().rounded(4).bg(c.running ? t.done : t.dim))
+        .tooltip(`${c.image} · reads as ${L.signedInAs(c)}${c.auth.read ? `, changes as ${c.auth.user}` : ""}${c.production ? " · looks like production" : ""}`)
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(c.running ? t.foreground : t.muted).child(c.id))
+        .when(Boolean(c.production), (e) => e.child(div().flex_none().px(5).rounded(3).text_size(9).bg(t.ansi1).text_color(t.accent_foreground).child("prod")))
         .child(this.engineBadge(c, t));
     }
     if (row.kind === "db") {
@@ -464,6 +520,10 @@ export default class DbExplorer extends View {
     const withStart = [];
     for (const row of rows) {
       withStart.push(row);
+      if (row.kind === "conn" && row.expanded && row.conn.production && !row.conn.confirmed) {
+        withStart.push({ kind: "confirm", key: `p/${row.conn.id}`, depth: 1, text: "Looks like production. Click to connect (read-only).", conn: row.conn });
+        continue;
+      }
       if (row.kind === "conn" && row.expanded && !row.conn.running) {
         const cs = this.open[row.conn.id];
         withStart.push(cs?.loading
@@ -486,6 +546,7 @@ export default class DbExplorer extends View {
         .child(div().id("dbx-refresh").w(24).h(24).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
           .hover((s) => s.bg(t.hover)).tooltip("Load again").on_click((_e, cx) => this.refresh(cx))
           .child(spinning ? icon.spin(900) : icon)))
+      .when(Boolean(this.target?.remote), (e) => e.child(this.targetBanner(t)))
       .child(h_flex().flex_none().px(8).py(6).border_b(1).border_color(t.border).child(this.inputBox("filter", this.filterInput, t)))
       .when(Boolean(this.connsError), (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.ansi1).child(this.connsError)))
       .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers…")))
@@ -494,6 +555,18 @@ export default class DbExplorer extends View {
           (range) => withStart.slice(range.start, range.end).map((row) => this.treeRow(row, t))).size_full()
           .on_item_click((key, cx) => this.clickTree(key, cx)))
         .child(Scrollbar.vertical("dbx-tree").absolute().inset_0()));
+  }
+
+  // Docker talks to another machine: say so plainly, and ask before the first query.
+  targetBanner(t) {
+    const tg = this.target;
+    const link = (id, label, onClick) => div().id(id).flex_none().px(8).h(22).flex().items_center().rounded(5).text_size(11).font_semibold()
+      .bg(t.background).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => onClick(cx)).child(label);
+    return v_flex().flex_none().gap(6).px(12).py(8).bg(t.ansi1).text_color(t.accent_foreground).text_size(11)
+      .child(div().font_semibold().child(`Docker talks to "${tg.name}", not to this computer`))
+      .child(div().truncate().tooltip(tg.host).child(tg.host))
+      .child(div().child(tg.allowed ? "Allowed. Queries run on that machine." : "The containers below are on that machine. Nothing runs until you allow it."))
+      .child(h_flex().gap(6).child(tg.allowed ? link("dbx-forget", "Forget", (cx) => this.forgetTarget(cx)) : link("dbx-allow", "Allow this connection", (cx) => this.allowTarget(cx))));
   }
 
   grid(id, grid, t, emptyText) {

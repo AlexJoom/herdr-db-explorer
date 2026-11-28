@@ -56,6 +56,42 @@ your terminals and agents. You can also run SQL.
 The animation uses fictional data. [media/demo.mp4](media/demo.mp4) is the same animation in
 1080p.
 
+## Security
+
+DB Explorer opens your databases without asking for a password. Before you use it at work, know what
+that means.
+
+**What it does not add.** It connects with `docker exec`. On Linux, anyone who can run `docker` already
+has root-level control of the computer: `docker inspect` shows every container's passwords in plain
+text, and `docker exec` opens a shell in any container. DB Explorer uses that access; it does not create
+it. It stores no passwords (the command names only the variable that holds one), opens no network port
+and sends nothing off the computer.
+
+**What it protects against.**
+
+- **Docker that talks to another machine.** When the Docker context or `DOCKER_HOST` points anywhere
+  but a local socket (`ssh://`, `tcp://`, a tunnel included), a red banner says so, and no query runs
+  until you click **Allow this connection**. The choice is kept per context and address in
+  `~/.config/herdr-app/data/db-explorer/allowed-docker.json`; **Forget** takes it back.
+- **Containers that look like production.** A name, project or label with `prod`, `production`, `prd` or
+  `live`, or an environment such as `APP_ENV=production`, gives the container a red **prod** badge.
+  It connects only after you click the line under it, once per session, and then read-only.
+- **More rights than needed.** Reads use the application's own user when the container has one
+  (`MYSQL_USER`, `MARIADB_USER`, DDEV's `db`), so browsing sees what the application sees. Root is used
+  only after you switch on **Allow changes**. The container's tooltip says who reads and who writes.
+  PostgreSQL images have no second user, so there it stays the image's user.
+- **Mistakes.** Every session is read-only unless **Allow changes** is on, and the database server
+  enforces it.
+
+**What stays your responsibility.**
+
+- Local copies of production data are still easy to see: lock your screen, and mind screen sharing
+  and screenshots.
+- On a computer shared by several users, others can see the SQL text of a running query in the process
+  list (never the passwords).
+- The database sees the container's own users, so its logs cannot tell who used DB Explorer. If your
+  company needs that, use its approved database tools instead.
+
 ## Install
 
 You need Docker and the Herdr app.

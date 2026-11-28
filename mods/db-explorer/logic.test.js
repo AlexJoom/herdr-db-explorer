@@ -185,3 +185,46 @@ test("partitions: counted on their table, and in the diagram label", async () =>
   assert.match(allColumnsSql("pg", "x"), /not c\.relispartition/);
   assert.match(foreignKeysSql("pg", "x", null), /not rf\.relispartition and not rt\.relispartition/);
 });
+
+test("reads use the application's user; root only when changes are allowed", async () => {
+  const { authOf, dockerArgs, signedInAs } = await import("./logic.js");
+  const auth = authOf("mysql", "mysql:8", { MYSQL_ROOT_PASSWORD: "r", MYSQL_USER: "app", MYSQL_PASSWORD: "p", MYSQL_DATABASE: "shop" });
+  assert.deepEqual(auth.read, { user: "app", password: { env: "MYSQL_PASSWORD" } });
+  const conn = { id: "db", engine: "mysql", auth };
+  assert.equal(dockerArgs(conn, "shop", "select 1")[6], "app");
+  assert.match(dockerArgs(conn, "shop", "select 1")[4], /MYSQL_PASSWORD/);
+  assert.equal(dockerArgs(conn, "shop", "delete from t", { readOnly: false })[6], "root");
+  assert.equal(signedInAs(conn), "app");
+  assert.equal(authOf("mysql", "ddev/ddev-dbserver-mysql-8.0:v1", {}).read.user, "db");
+  assert.equal(authOf("mysql", "mysql:8", { MYSQL_ROOT_PASSWORD: "r" }).read, undefined);
+  assert.equal(authOf("pg", "postgres:16", { POSTGRES_PASSWORD: "x" }).read, undefined);
+});
+
+test("parseDockerTarget: only a local socket is this computer", async () => {
+  const { parseDockerTarget } = await import("./logic.js");
+  assert.equal(parseDockerTarget("default|unix:///var/run/docker.sock").remote, false);
+  assert.equal(parseDockerTarget("desktop-linux|unix:///home/a/.docker/desktop/docker.sock").remote, false);
+  assert.equal(parseDockerTarget("staging|ssh://deploy@staging.example.com").remote, true);
+  assert.equal(parseDockerTarget("DOCKER_HOST|tcp://127.0.0.1:2375").remote, true);
+  assert.equal(parseDockerTarget("").remote, false);
+});
+
+test("looksLikeProduction", async () => {
+  const { looksLikeProduction } = await import("./logic.js");
+  assert.equal(looksLikeProduction("shop-prod-db", "", {}, {}), true);
+  assert.equal(looksLikeProduction("db", "billing-production", {}, {}), true);
+  assert.equal(looksLikeProduction("db", "", { "com.example.environment": "live" }, {}), true);
+  assert.equal(looksLikeProduction("db", "", {}, { APP_ENV: "production" }), true);
+  assert.equal(looksLikeProduction("product-db", "products", {}, { NODE_ENV: "development" }), false);
+  assert.equal(looksLikeProduction("ddev-shop-db", "shop", {}, {}), false);
+});
+
+test("application users connect over TCP without option files; root keeps the socket", async () => {
+  const { dockerArgs } = await import("./logic.js");
+  const conn = { id: "db", engine: "mysql", auth: { user: "root", password: { literal: "root" }, read: { user: "db", password: { literal: "db" } } } };
+  const read = dockerArgs(conn, "db", "select 1")[4];
+  assert.match(read, /--no-defaults -u"\$1"/);
+  assert.match(read, /--protocol=TCP -h127\.0\.0\.1/);
+  const write = dockerArgs(conn, "db", "delete from t", { readOnly: false })[4];
+  assert.doesNotMatch(write, /--no-defaults|--protocol=TCP/);
+});

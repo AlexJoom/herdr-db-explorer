@@ -36,14 +36,18 @@ const isDdev = (image) => /ddev-dbserver/i.test(image ?? "");
 
 // How to sign in inside the container. Passwords stay in the container: the
 // command names the environment variable that holds the password, never its value.
+// `read` is the application's own user, when the container has one: reads use it, so browsing
+// gets only the rights the application has; root is kept for "Allow changes".
 export function authOf(engine, image, env) {
   if (engine === "mysql") {
-    if (isDdev(image)) return { user: "root", password: { literal: "root" }, database: "db" };
+    if (isDdev(image)) return { user: "root", password: { literal: "root" }, database: "db", read: { user: "db", password: { literal: "db" } } };
+    const appUser = env.MYSQL_USER ? ["MYSQL_USER", "MYSQL_PASSWORD"] : env.MARIADB_USER ? ["MARIADB_USER", "MARIADB_PASSWORD"] : null;
+    const read = appUser && env[appUser[1]] ? { user: env[appUser[0]], password: { env: appUser[1] } } : null;
     for (const name of ["MYSQL_ROOT_PASSWORD", "MARIADB_ROOT_PASSWORD"]) {
-      if (env[name]) return { user: "root", password: { env: name }, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "" };
+      if (env[name]) return { user: "root", password: { env: name }, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "", ...(read ? { read } : {}) };
     }
     if (env.MYSQL_ALLOW_EMPTY_PASSWORD || env.MARIADB_ALLOW_EMPTY_ROOT_PASSWORD) {
-      return { user: "root", password: null, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "" };
+      return { user: "root", password: null, database: env.MYSQL_DATABASE || env.MARIADB_DATABASE || "", ...(read ? { read } : {}) };
     }
     for (const [user, pass, db] of [["MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"], ["MARIADB_USER", "MARIADB_PASSWORD", "MARIADB_DATABASE"]]) {
       if (env[user]) return { user: env[user], password: env[pass] ? { env: pass } : null, database: env[db] || "" };
@@ -104,6 +108,7 @@ export function parseContainers(inspectJson) {
       auth: authOf(engine, image, env),
       ...projectOf(c.Config.Labels),
     });
+    out.at(-1).production = looksLikeProduction(out.at(-1).id, out.at(-1).project, c.Config.Labels, env);
     const conn = out.at(-1);
     if (!conn.project) {
       const n = privateNetworks(c).find((x) => byNetwork.has(x));
@@ -132,6 +137,12 @@ function passwordLine(password, variable) {
 
 export function mysqlScript(auth, { readOnly, limitRows }) {
   const flags = ["-X", "--default-character-set=utf8mb4", "--connect-timeout=5"];
+  // Application users are often created for network connections only ('db'@'%' in DDEV): connect
+  // over TCP inside the container. Root keeps the local socket, where it is usually allowed.
+  // An option file in the container (DDEV's ~/.my.cnf) can set root's password and beat MYSQL_PWD:
+  // application users start without option files.
+  const app = auth.user !== "root";
+  if (app) flags.push("--protocol=TCP", "-h127.0.0.1");
   const setup = [];
   if (readOnly) setup.push("SET SESSION TRANSACTION READ ONLY;");
   if (limitRows) setup.push(`SET SESSION sql_select_limit=${RESULT_LIMIT};`);
@@ -142,7 +153,7 @@ export function mysqlScript(auth, { readOnly, limitRows }) {
     setup.length ? `S="${setup.join(" ")}
 $S"` : "",
     `if [ -n "$2" ]; then D="-D$2"; else D=""; fi`,
-    `MYSQL_PWD="$P" "$C" -u"$1" $D ${flags.join(" ")} -e "$S" | head -c ${OUTPUT_LIMIT}`,
+    `MYSQL_PWD="$P" "$C" ${app ? "--no-defaults " : ""}-u"$1" $D ${flags.join(" ")} -e "$S" | head -c ${OUTPUT_LIMIT}`,
   ].filter(Boolean).join("\n");
 }
 
@@ -159,9 +170,39 @@ export function pgScript(auth, { readOnly }) {
 
 // The full argument list for `docker`.
 export function dockerArgs(conn, database, sql, { readOnly = true, limitRows = false } = {}) {
-  const script = conn.engine === "mysql" ? mysqlScript(conn.auth, { readOnly, limitRows }) : pgScript(conn.auth, { readOnly });
-  const literal = conn.auth.password?.literal ?? "";
-  return ["exec", conn.id, "sh", "-c", script, "sh", conn.auth.user, database ?? "", sql, literal];
+  // Reads go through the application's user when there is one; root only when changes are allowed.
+  const auth = readOnly && conn.auth.read ? { ...conn.auth, ...conn.auth.read } : conn.auth;
+  const script = conn.engine === "mysql" ? mysqlScript(auth, { readOnly, limitRows }) : pgScript(auth, { readOnly });
+  const literal = auth.password?.literal ?? "";
+  return ["exec", conn.id, "sh", "-c", script, "sh", auth.user, database ?? "", sql, literal];
+}
+
+export const signedInAs = (conn, readOnly = true) => (readOnly && conn.auth.read ? conn.auth.read.user : conn.auth.user);
+
+// ---------------------------------------------------------------------------
+// Safety
+
+// The shell line that says where docker talks to: "name|host". DOCKER_HOST wins over the context.
+export const DOCKER_TARGET_SCRIPT = 'if [ -n "$DOCKER_HOST" ]; then printf "DOCKER_HOST|%s" "$DOCKER_HOST"; '
+  + 'else n=$(docker context show 2>/dev/null || echo default); '
+  + 'h=$(docker context inspect "$n" --format "{{.Endpoints.docker.Host}}" 2>/dev/null); printf "%s|%s" "$n" "$h"; fi';
+
+// Only a local socket counts as this computer; tcp:// and ssh:// may be anywhere, a tunnel included.
+export function parseDockerTarget(text) {
+  const [name = "default", host = ""] = String(text ?? "").trim().split("|");
+  const local = host === "" || /^(unix|npipe):\/\//.test(host);
+  return { name, host, remote: !local, key: `${name}|${host}` };
+}
+
+const PROD_WORD = /(^|[^a-z])(prod|production|prd|live)([^a-z]|$)/i;
+const PROD_ENV = ["APP_ENV", "NODE_ENV", "RAILS_ENV", "DJANGO_ENV", "ENVIRONMENT", "ENV", "STAGE", "SPRING_PROFILES_ACTIVE", "ASPNETCORE_ENVIRONMENT"];
+
+// Does a container look like production? Its name, project or labels say so, or its environment does.
+export function looksLikeProduction(name, project, labels, env) {
+  if (PROD_WORD.test(name ?? "") || PROD_WORD.test(project ?? "")) return true;
+  for (const [k, v] of Object.entries(labels ?? {})) if (/env|stage|tier/i.test(k) && PROD_WORD.test(String(v))) return true;
+  for (const k of PROD_ENV) if (env?.[k] && /^(prod|production|prd|live)$/i.test(env[k])) return true;
+  return false;
 }
 
 // Errors arrive on stderr; notices and warnings do not count.
