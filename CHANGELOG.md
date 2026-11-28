@@ -3,6 +3,14 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.6.0 (2026-11-28)
+
+- **A menu for each table in the diagram.** Right-click a table, or click its **⋯**, to show its
+  neighbours, open its data or structure, query it in SQL, copy its name, or put it back where the layout drew it.
+- **A click on a table selects it** and lights up its lines. Before, a click showed its neighbours at
+  once; now **Show neighbours** in the menu does that.
+- Picking a table never switches the diagram to "Around" by itself.
+
 ## 1.5.1 (2026-11-28)
 
 - **A diagram toolbar you can read.** Each group has a label: Layout, Show, Neighbour levels and Zoom.

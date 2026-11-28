@@ -148,12 +148,19 @@ structure or an SQL editor for the picked table or database.
   counted again. The other lines stay as the layout drew them. Boxes move only on a finished drawing,
   not while the search runs. **Reset positions** (toolbar, when tables are moved) clears the file. The
   bar at the referenced end sits on the side the line leaves. A moved table does not make Fit run.
+- Table menu: right-click a box, or click the **⋯** at the right of its header (shown on the hovered
+  box, from 30% zoom), to open a 230px menu (`popover`, 8px radius) at the pointer or under the ⋯, kept
+  inside the canvas: the table name (dim), **Show neighbours** (Around this table; "Neighbours shown"
+  and dim when it already is), then **Open data** / **Open structure** / **Query in SQL** / **Copy
+  name**, then **Reset position** (dim unless the table was moved). A press outside, Esc or an action closes it. Esc order: menu, help card,
+  selection, Around. Before an action picks a table, `pinMode()` turns `auto` into the mode on screen, so
+  picking a table (here or in the sidebar) never switches the view to Around by itself.
 - Selection: a left-button drag on the empty canvas (no Space) draws a selection box (accent border,
   accent fill at 12%); every box it touches (`boxesInRect`) is selected while it grows; Shift keeps the
   earlier selection. Selected boxes: 2px accent border, `selected` background. Shift+click on a box adds
   or removes it (and does not open it). A drag on a selected box moves all selected boxes; a drag on
-  another box moves it alone. A plain click on an unselected box clears the selection and opens the
-  table. A press on the empty canvas without a drag, or Esc, clears the selection (Esc first clears the
+  another box moves it alone. A plain click on a box selects only that box; it does not open the table
+  (the menu does). Lines of selected boxes are drawn like those of the focused table. A press on the empty canvas without a drag, or Esc, clears the selection (Esc first clears the
   selection, then leaves Around). The selection belongs to one drawing; the toolbar adds "· 3 selected".
 
 - Diagram moving: the canvas is `overflow_hidden` with the drawing in an absolute div at

@@ -383,6 +383,7 @@ export default class DbExplorer extends View {
     this.selectContext(conn, db, table, cx);
     // In the diagram, a table picked in the list stays in the diagram, moved to the middle of the canvas.
     if (this.tab === "diagram" && table.kind === "table") {
+      this.diagram.pinMode();
       if (reveal) this.diagram.reveal = L.tableId(conn.engine, table.schema, table.name);
     } else if (this.tab === "sql" || this.tab === "diagram") this.tab = "data";
     this.searchInput.set_value("");
@@ -541,7 +542,7 @@ export default class DbExplorer extends View {
     const k = e.keystroke;
     if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
-      if (this.tab === "diagram" && (this.diagram.closeHelp(cx) || this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
+      if (this.tab === "diagram" && (this.diagram.closeMenu(cx) || this.diagram.closeHelp(cx) || this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
       const grid = this.activeGrid();
       if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
     }

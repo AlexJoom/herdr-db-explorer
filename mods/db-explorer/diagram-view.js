@@ -16,6 +16,7 @@ const MIN_ZOOM = 0.05;
 const UNTANGLE_BUDGET = 15000;
 const ROWS_FROM_ZOOM = 0.3;
 const TOOLBAR_H = 52;
+const MENU_W = 230;
 
 // A short, stable key for a schema, so a finished drawing can be kept and reused.
 function schemaHash(tables, links) {
@@ -65,6 +66,7 @@ export class Diagram {
     this.boxDrag = null; // tables being moved
     this.selection = { hash: null, ids: new Set() }; // selected tables, for one drawing
     this.marquee = null; // a selection box being drawn
+    this.menu = null; // the open table menu: { id, x, y } in canvas px
     this.reveal = null; // a table to move to the middle of the canvas at the next drawing
     this.space = false; // Space is held: a drag moves the drawing, as in Figma
   }
@@ -199,6 +201,68 @@ export class Diagram {
   select(ids, cx) {
     this.selection = { hash: this.cache?.hash ?? null, ids: new Set(ids) };
     cx.notify();
+  }
+
+  // The table menu, at a point of the canvas (kept inside it).
+  openMenu(id, x, y, cx) {
+    const a = this.lastArea ?? { w: 800, h: 600 };
+    this.menu = { id, x: Math.max(4, Math.min(x, a.w - MENU_W - 4)), y: Math.max(4, Math.min(y, a.h - 330)) };
+    if (!this.selected().has(id)) this.select([id], cx);
+    cx.notify();
+  }
+
+  closeMenu(cx) {
+    if (!this.menu) return false;
+    this.menu = null;
+    cx.notify();
+    return true;
+  }
+
+  // In "auto", the view depends on the picked table. Before an action picks a table, keep the view on screen.
+  pinMode() {
+    if (this.mode === "auto" && this.cache?.mode) this.mode = this.cache.mode;
+  }
+
+  tableMenu(view, t) {
+    const m = this.menu;
+    const res = this.cache?.result;
+    const tb = res?.tables.get(m.id);
+    if (!tb) return div();
+    const close = () => { this.menu = null; };
+    const item = (id, label, hint, onClick, enabled = true) => h_flex().id(`dbx-menu-${id}`).h(28).px(10).gap(8).items_center().rounded(5).text_size(12)
+      .text_color(enabled ? t.foreground : t.dim)
+      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { close(); onClick(cx); }))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(hint), (e) => e.child(div().flex_none().text_size(10.5).text_color(t.dim).child(hint)));
+    const line = () => div().h(1).my(4).bg(t.border);
+    const conn = view.conn(view.sel.connId);
+    const focus = this.focusId(conn, view.sel);
+    const around = this.cache?.mode === "around" && focus === m.id;
+    const moved = Boolean(this.cache?.hash && this.moves.get(this.cache.hash)?.[m.id]);
+    const open = (tab) => (cx) => { this.pinMode(); view.openFromDiagram(tb, cx); if (tab !== "diagram") view.showTab(tab, cx); };
+    return v_flex().id("dbx-dg-menu").absolute().left(m.x).top(m.y).w(MENU_W).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover)
+      .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
+      .child(div().px(10).pt(4).pb(6).text_size(11).font_semibold().text_color(t.dim).truncate().child(tb.label))
+      .child(item("around", around ? "Neighbours shown" : "Show neighbours", "", (cx) => {
+        view.openFromDiagram(tb, cx);
+        this.mode = "around";
+        this.style = this.style === "layered" ? "layered" : "auto";
+        this.cache = null;
+        cx.notify();
+      }, !around))
+      .child(line())
+      .child(item("data", "Open data", "rows", open("data")))
+      .child(item("structure", "Open structure", "columns", open("structure")))
+      .child(item("sql", "Query in SQL", "SELECT", (cx) => { this.pinMode(); view.openFromDiagram(tb, cx); view.queryTable(cx); }))
+      .child(item("copy", "Copy name", "", (cx) => view.copy(tb.schema && conn.engine !== "mysql" ? `${tb.schema}.${tb.name}` : tb.name, cx)))
+      .child(line())
+      .child(item("reset", "Reset position", "", (cx) => {
+        const all = { ...(this.moves.get(this.cache.hash) ?? {}) };
+        delete all[m.id];
+        this.moves.set(this.cache.hash, all);
+        this.saveMoves(this.cache.hash);
+        cx.notify();
+      }, moved));
   }
 
   // Esc: close the help card first. True when it was open.
@@ -470,7 +534,8 @@ export class Diagram {
           ["Fit", "Show the whole diagram."],
         ]))
         .child(section("MOUSE AND KEYS", [
-          ["Click a table", "Open it. In Around, it becomes the centre."],
+          ["Click a table", "Select it: its lines light up."],
+          ["Right-click or ⋯", "The table's menu: show neighbours, open data or structure, query in SQL, copy the name."],
           ["Drag a table", "Move it. Reset positions puts the tables back."],
           ["Drag on empty space", "Select the tables in the box. Shift+click adds or removes one table."],
           ["Space + drag", "Move the whole diagram. The wheel moves it too."],
@@ -485,7 +550,8 @@ export class Diagram {
     const conn = view.conn(view.sel.connId);
     const focus = this.focusId(conn, view.sel);
     const wrap = (body, info) => v_flex().flex_1().min_h(0).child(this.toolbar(view, t, info, focus))
-      .child(div().relative().flex_1().min_h(0).child(body).when(Boolean(this.help), (e) => e.child(this.helpCard(view, t))));
+      .child(div().relative().flex_1().min_h(0).child(body).when(Boolean(this.help), (e) => e.child(this.helpCard(view, t)))
+      .when(Boolean(this.menu), (e) => e.child(this.tableMenu(view, t))));
     const center = (text, extra) => v_flex().flex_1().min_h(0).items_center().justify_center().gap(10).text_color(t.dim).text_size(12).child(text).when(Boolean(extra), (e) => e.child(extra));
     if (this.error) return wrap(center(this.error));
     if (this.loading || !this.input) return wrap(center("Reading tables and foreign keys…"));
@@ -557,7 +623,7 @@ export class Diagram {
     const rows = z >= ROWS_FROM_ZOOM;
     const mono = settings().font_family ?? "JetBrains Mono";
     const X = (v) => (v + MARGIN) * z;
-    const hot = new Set([this.hover, focus].filter(Boolean));
+    const hot = new Set([this.hover, focus, ...this.selected()].filter(Boolean));
     const lines = [];
     const hotLines = [];
     for (const r of res.routes) {
@@ -601,20 +667,30 @@ export class Diagram {
         .tooltip(`${tb.label} · ${tb.columns.length} columns. Click to open${editable ? ", drag to move" : ""}.`)
         .on_click((e, cx) => {
           if (this.dragged || this.space) return;
-          // Shift+click adds the table to the selection or takes it out; a plain click opens it.
+          // A click selects the table (its lines light up); Shift+click adds it or takes it out.
+          // Everything else is in the table's menu: right-click or ⋯.
           if (e.modifiers?.shift) {
-            if (!editable) return;
             const ids = new Set(selected);
             if (ids.has(b.id)) ids.delete(b.id); else ids.add(b.id);
             this.select(ids, cx);
             return;
           }
-          if (selected.size && !selected.has(b.id)) this.select([], cx);
-          view.openFromDiagram(tb, cx);
+          this.select([b.id], cx);
         })
+        .on_mouse_down("right", () => { this.menuFor = b.id; })
         .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
           .child(div().min_w(0).truncate().font_semibold().text_size(12 * z).child(tb.partitions ? tb.label.replace(/ · \d+ partitions?$/, "") : tb.label))
-          .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`))))
+          .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`)))
+          // ⋯ opens the table's menu, under the button; shown on the hovered table and the one with the menu.
+          .when(rows && (isHover || this.menu?.id === b.id), (e) => e.child(div().flex_1())
+            .child(div().id(`dbx-box-more-${b.id}`).flex_none().px(Math.max(3, 5 * z)).h(Math.min(BOX.header * z, Math.max(12, 18 * z))).flex().items_center().rounded(4).text_size(Math.max(11, 13 * z)).text_color(t.muted)
+              .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Options for this table (or right-click)")
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => {
+                cx.stop_propagation();
+                this.openMenu(b.id, X(b.x + b.w) - this.pan.x - MENU_W, X(b.y) + BOX.header * z - this.pan.y, cx);
+              })
+              .child("⋯"))))
         .children((rows ? shown : []).map((c) => h_flex().h(BOX.row * z).flex_none().px(BOX.padX * z).gap(6 * z).items_center().font_family(mono).text_size(10.5 * z)
           .child(div().w(18 * z).flex_none().text_size(8.5 * z).text_color(c.key === "PRI" ? t.ansi3 : c.fk ? t.ansi5 : t.dim).child(c.key === "PRI" ? "PK" : c.fk ? "FK" : ""))
           .child(div().flex_1().min_w(0).truncate().text_color(c.key === "PRI" ? t.foreground : t.foreground).when(c.key === "PRI", (e) => e.font_semibold()).child(c.name))
@@ -664,6 +740,13 @@ export class Diagram {
           return;
         }
         this.drag = { x: e.position.x, y: e.position.y, px: this.pan.x, py: this.pan.y, moved: false };
+      })
+      .on_mouse_down("right", (e, cx) => {
+        const id = this.menuFor;
+        this.menuFor = null;
+        if (!id) return;
+        const l = local(e);
+        if (l) this.openMenu(id, l.x, l.y, cx);
       })
       .on_window_mouse_move((e, cx) => {
         const m = this.boxDrag;

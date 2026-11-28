@@ -29,7 +29,9 @@ your terminals and agents. You can also run SQL.
 - **Draws the database diagram.** Tables as boxes with their columns, keys and types; foreign keys as
   lines with only horizontal and vertical segments. Draw all tables, or one table with its neighbours
   ("Around"), with 1, 2 or 3 levels of neighbours; click a table in the diagram to move the centre
-  there. In the Diagram tab, a click on a table in the sidebar keeps the diagram and moves that
+  there. A click on a table in the diagram selects it and lights up its lines. Right-click a table, or
+  click its **⋯**, for its menu: **Show neighbours**, **Open data**, **Open structure**, **Query in SQL**,
+  **Copy name** and **Reset position**. In the Diagram tab, a click on a table in the sidebar keeps the diagram and moves that
   table to the middle. To go back to all tables, click **All tables** or press Esc.
   Drag a table to move it; its lines are drawn again, and **Reset positions** puts the tables back.
   To move several tables, drag on an empty part of the diagram to draw a selection box (Shift+click
