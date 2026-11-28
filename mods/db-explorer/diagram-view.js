@@ -232,12 +232,13 @@ export class Diagram {
     if (!res || checking()) return;
     const conn = view.conn(view.sel.connId);
     const focus = this.focusId(conn, view.sel);
-    const around = this.cache.mode === "around" && focus ? `-around-${focus}` : "";
+    const around = this.cache.mode === "around" && focus ? `-around-${focus}-${this.depth}level${this.depth === 1 ? "" : "s"}` : "";
+    const aroundText = around ? ` · around ${focus} · ${this.depth} level${this.depth === 1 ? "" : "s"}` : "";
     const d = new Date();
     const two = (n) => String(n).padStart(2, "0");
     const stamp = `${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
     const name = `${conn.id}-${view.sel.db}${around}-${stamp}`.replace(/[^A-Za-z0-9._-]+/g, "_");
-    const title = `${conn.project ? `${conn.project} · ` : ""}${conn.id} · ${view.sel.db}${around ? ` · around ${focus}` : ""} · ${this.cache.count} tables`;
+    const title = `${conn.project ? `${conn.project} · ` : ""}${conn.id} · ${view.sel.db}${aroundText} · ${this.cache.count} tables`;
     this.exporting = true;
     cx.notify();
     cx.spawn(async (cx) => {
@@ -401,7 +402,8 @@ export class Diagram {
         .tooltip(`${tb.label} · ${tb.columns.length} columns. Click to open.`)
         .on_click((_e, cx) => view.openFromDiagram(tb, cx))
         .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
-          .child(div().truncate().font_semibold().text_size(12 * z).child(tb.label)))
+          .child(div().min_w(0).truncate().font_semibold().text_size(12 * z).child(tb.partitions ? tb.label.replace(/ · \d+ partitions?$/, "") : tb.label))
+          .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`))))
         .children((rows ? shown : []).map((c) => h_flex().h(BOX.row * z).flex_none().px(BOX.padX * z).gap(6 * z).items_center().font_family(mono).text_size(10.5 * z)
           .child(div().w(18 * z).flex_none().text_size(8.5 * z).text_color(c.key === "PRI" ? t.ansi3 : c.fk ? t.ansi5 : t.dim).child(c.key === "PRI" ? "PK" : c.fk ? "FK" : ""))
           .child(div().flex_1().min_w(0).truncate().text_color(c.key === "PRI" ? t.foreground : t.foreground).when(c.key === "PRI", (e) => e.font_semibold()).child(c.name))

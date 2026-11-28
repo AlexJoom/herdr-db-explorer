@@ -84,3 +84,21 @@ test("toSvg draws every table and line, and escapes names", () => {
   assert.equal((svg.match(/fill="none" stroke=/g) ?? []).length, 1);
   assert.ok(width > 0 && height > 0);
 });
+
+test("toSvg keeps long names inside their box", async () => {
+  const { fit } = await import("./diagram-svg.js");
+  assert.equal(fit("short", 100, 7), "short");
+  assert.equal(fit("projects_transactioneventprojecthourlystatistic · 10 partitions", 140, 7), "projects_transactio…");
+  const long = { id: "t", label: "projects_transactioneventprojecthourlystatistic · 10 partitions", columns: [{ name: "a_really_long_column_name_that_goes_on", type: "timestamp with time zone" }] };
+  const { svg } = toSvg(layout([long], []));
+  assert.match(svg, /…</);
+  assert.doesNotMatch(svg, /10 partitions</);
+});
+
+test("box titles keep the partition count when the name shortens", async () => {
+  const { boxTitle } = await import("./diagram-svg.js");
+  const t = { label: "projects_transactioneventprojecthourlystatistic · 10 partitions", partitions: 10 };
+  const title = boxTitle(t, 300);
+  assert.match(title, /… · 10 partitions$/);
+  assert.equal(boxTitle({ label: "users", partitions: null }, 300), "users");
+});

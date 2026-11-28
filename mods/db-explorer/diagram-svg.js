@@ -2,6 +2,23 @@
 import { BOX, segments } from "./diagram.js";
 
 const MARGIN = 40;
+// Average glyph widths of the fonts in use, to keep text inside its box.
+const TITLE_CHAR = 7.4;
+const NAME_CHAR = 6.4;
+const TYPE_CHAR = 6.1;
+export const fit = (text, room, charW) => {
+  const max = Math.max(1, Math.floor(room / charW));
+  return text.length <= max ? text : `${text.slice(0, Math.max(1, max - 1))}…`;
+};
+
+// A box title that fits: the table name shortens, the partition count stays.
+export function boxTitle(t, room) {
+  const suffix = t.partitions ? ` · ${t.partitions} partition${t.partitions === 1 ? "" : "s"}` : "";
+  const name = suffix && t.label.endsWith(suffix) ? t.label.slice(0, -suffix.length) : t.label;
+  if (!suffix) return fit(name, room, TITLE_CHAR);
+  return fit(name, room - suffix.length * TITLE_CHAR, TITLE_CHAR) + suffix;
+}
+
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 export const LIGHT = {
@@ -48,14 +65,15 @@ export function toSvg(res, { colors = LIGHT, focus = null, title = "", font = "I
     out.push(`<rect x="${x}" y="${y}" width="${b.w}" height="${b.h}" rx="6" fill="${c.box}" stroke="${isFocus ? c.hot : c.border}" stroke-width="${isFocus ? 2 : 1}"/>`);
     out.push(`<path d="M${x} ${y + BOX.header} V${y + 6} a6 6 0 0 1 6 -6 H${x + b.w - 6} a6 6 0 0 1 6 6 V${y + BOX.header} Z" fill="${isFocus ? c.focusHeader : c.header}"/>`);
     out.push(`<line x1="${x}" y1="${y + BOX.header}" x2="${x + b.w}" y2="${y + BOX.header}" stroke="${c.border}"/>`);
-    out.push(`<text x="${x + BOX.padX}" y="${y + BOX.header / 2 + 4.5}" font-family="${esc(font)}" font-size="12.5" font-weight="600" fill="${c.text}">${esc(t.label)}</text>`);
+    out.push(`<text x="${x + BOX.padX}" y="${y + BOX.header / 2 + 4.5}" font-family="${esc(font)}" font-size="12.5" font-weight="600" fill="${c.text}">${esc(boxTitle(t, b.w - BOX.padX * 2))}</text>`);
     const shown = t.columns.slice(0, BOX.maxRows);
     shown.forEach((col, i) => {
       const ry = y + BOX.header + i * BOX.row + BOX.row / 2 + 3.5;
       const mark = col.key === "PRI" ? ["PK", c.pk] : col.fk ? ["FK", c.fk] : null;
       if (mark) out.push(`<text x="${x + BOX.padX}" y="${ry - 0.5}" font-family="${esc(font)}" font-size="8.5" font-weight="700" fill="${mark[1]}">${mark[0]}</text>`);
-      out.push(`<text x="${x + BOX.padX + 22}" y="${ry}" font-family="${esc(mono)}" font-size="10.5" ${col.key === "PRI" ? 'font-weight="700" ' : ""}fill="${c.text}">${esc(col.name)}</text>`);
       const type = col.type.length > 16 ? `${col.type.slice(0, 15)}…` : col.type;
+      const nameRoom = b.w - BOX.padX * 2 - 22 - type.length * TYPE_CHAR - 8;
+      out.push(`<text x="${x + BOX.padX + 22}" y="${ry}" font-family="${esc(mono)}" font-size="10.5" ${col.key === "PRI" ? 'font-weight="700" ' : ""}fill="${c.text}">${esc(fit(col.name, nameRoom, NAME_CHAR))}</text>`);
       out.push(`<text x="${x + b.w - BOX.padX}" y="${ry}" text-anchor="end" font-family="${esc(mono)}" font-size="10" fill="${c.dim}">${esc(type)}</text>`);
     });
     const more = t.columns.length - shown.length;
