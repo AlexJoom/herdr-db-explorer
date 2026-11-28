@@ -43,7 +43,7 @@ The animation uses fictional data. [media/demo.mp4](media/demo.mp4) is the same 
 You need Docker and the Herdr app.
 
 ```sh
-git clone <this repository> herdr-db-explorer
+git clone https://github.com/AlexJoom/herdr-db-explorer.git
 ln -s "$PWD/herdr-db-explorer/mods/db-explorer" ~/.config/herdr-app/mods/db-explorer
 herdr-app check ~/.config/herdr-app/mods/db-explorer
 herdr-app do tab.new --mod db-explorer --name "DB Explorer"
