@@ -376,11 +376,14 @@ export default class DbExplorer extends View {
     cx.notify();
   }
 
-  openTable({ connId, db, table }, cx) {
+  openTable({ connId, db, table }, cx, { reveal = true } = {}) {
     const conn = this.conn(connId);
     if (!conn) return;
     this.selectContext(conn, db, table, cx);
-    if (this.tab === "sql" || this.tab === "diagram") this.tab = "data";
+    // In the diagram, a table picked in the list stays in the diagram, moved to the middle of the canvas.
+    if (this.tab === "diagram" && table.kind === "table") {
+      if (reveal) this.diagram.reveal = L.tableId(conn.engine, table.schema, table.name);
+    } else if (this.tab === "sql" || this.tab === "diagram") this.tab = "data";
     this.searchInput.set_value("");
     this.data.search = "";
     this.loadStructure(cx);
@@ -515,18 +518,29 @@ export default class DbExplorer extends View {
     const ds = this.open[this.sel.connId]?.dbs?.[this.sel.db];
     const table = ds?.tables?.find((x) => x.name === tb.name && (x.schema || "") === (tb.schema || "")) ?? { name: tb.name, schema: tb.schema, kind: "table", estRows: null, bytes: null };
     const keep = this.tab;
-    this.openTable({ connId: this.sel.connId, db: this.sel.db, table }, cx);
+    this.openTable({ connId: this.sel.connId, db: this.sel.db, table }, cx, { reveal: false });
     if (keep === "diagram") this.tab = "diagram";
     cx.notify();
   }
 
   // ---------------------------------------------------------------- events
 
+  // Space is the diagram's hand tool, unless an input box or the SQL editor has the keyboard.
+  diagramSpace(e, down, cx) {
+    if (!down && e.key === "space" && this.diagram.space) { this.diagram.spaceKey(false, cx); return true; }
+    if (this.tab !== "diagram" || e.key !== "space" || Object.values(this.typing).some(Boolean)) return false;
+    if (down && e.modifiers && (e.modifiers.control || e.modifiers.alt || e.modifiers.platform)) return false;
+    this.diagram.spaceKey(down, cx);
+    cx.stop_propagation();
+    return true;
+  }
+
   onKey(e, cx) {
+    if (this.diagramSpace(e, true, cx)) return;
     const k = e.keystroke;
     if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
-      if (this.tab === "diagram" && this.diagram.exitAround(cx)) { cx.stop_propagation(); return; }
+      if (this.tab === "diagram" && (this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
       const grid = this.activeGrid();
       if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
     }
@@ -1070,6 +1084,7 @@ export default class DbExplorer extends View {
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
+      .on_key_up((e, cx) => { this.diagramSpace(e, false, cx); })
       .child(this.sidebar(t, busy))
       .child(main);
   }

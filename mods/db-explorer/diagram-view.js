@@ -7,6 +7,7 @@ import { BOX, layout, neighbourhood, segments } from "./diagram.js";
 import { countCrossings, createUntangler } from "./untangle.js";
 import { createClusterer } from "./cluster.js";
 import { toSvg } from "./diagram-svg.js";
+import { applyMoves, boxesInRect } from "./moves.js";
 
 const ALL_LIMIT = 120;
 const MARGIN = 40;
@@ -38,6 +39,9 @@ const saved = {
   },
 };
 
+// Tables moved by hand, per drawing: { tableId: { x, y } }, next to the drawing's own file.
+const movesFile = (hash) => `${cacheDir()}/${hash}.moves.json`;
+
 export class Diagram {
   constructor() {
     this.key = null;
@@ -56,6 +60,12 @@ export class Diagram {
     this.pan = { x: 0, y: 0 }; // how far the drawing is moved, in script px
     this.drag = null; // a mouse drag in progress
     this.dragged = false; // the last press moved the drawing, so it is not a click
+    this.moves = new Map(); // drawing key → { tableId: { x, y } }, once read from its file
+    this.boxDrag = null; // tables being moved
+    this.selection = { hash: null, ids: new Set() }; // selected tables, for one drawing
+    this.marquee = null; // a selection box being drawn
+    this.reveal = null; // a table to move to the middle of the canvas at the next drawing
+    this.space = false; // Space is held: a drag moves the drawing, as in Figma
   }
 
   // Loads the columns and foreign keys of a database once; `run` executes SQL there.
@@ -118,8 +128,9 @@ export class Diagram {
     const run = `${set}|${style}`;
     const job = this.jobs.get(run);
     const finished = this.done.get(run);
-    if (this.cache?.key === cacheKey && !(style !== "layered" && finished && this.cache.result !== finished.result)) {
+    if (this.cache?.key === cacheKey && !(style !== "layered" && finished && this.cache.base !== finished.result)) {
       if (job) this.cache.progress = job.progress;
+      this.cache.result = this.withMoves(this.cache.hash, this.cache.base, cx);
       return this.cache;
     }
     const { ids, links } = mode === "around" ? neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus, this.depth) : { ids: null, links: this.input.links };
@@ -127,18 +138,89 @@ export class Diagram {
     const tooMany = mode === "all" && tables.length > ALL_LIMIT && !this.forceAll;
     let result = null;
     let progress = null;
+    let hash = null;
     if (!tooMany) {
       const layered = this.layeredFor(set, tables, links);
       result = layered;
+      hash = `${style}-${schemaHash(tables, links)}`;
       if (style !== "layered") {
-        const hash = `${style}-${schemaHash(tables, links)}`;
         if (finished) result = finished.result;
         else { this.untangle(run, hash, tables, links, cx); progress = this.jobs.get(run)?.progress ?? -1; }
       }
     }
-    if (this.cache?.result !== result) this.fitPending = true;
-    this.cache = { key: cacheKey, mode, style, run, result, tooMany, count: tables.length, linkCount: links.length, progress };
+    if (this.cache?.base !== result) this.fitPending = true;
+    // While the search runs, the quick drawing shows: tables move only on the finished one.
+    const base = result;
+    if (progress != null) hash = null;
+    result = this.withMoves(hash, base, cx);
+    this.cache = { key: cacheKey, mode, style, run, base, hash, result, tooMany, count: tables.length, linkCount: links.length, progress };
     return this.cache;
+  }
+
+  // The drawing with the tables moved by hand. Reads the moves file once per drawing.
+  withMoves(hash, base, cx) {
+    if (!hash || !base) return base;
+    if (!this.moves.has(hash)) {
+      this.moves.set(hash, {});
+      if (!checking()) cx.spawn(async (cx) => {
+        try {
+          const text = await readTextFile(movesFile(hash));
+          const m = text ? JSON.parse(text) : null;
+          if (m && typeof m === "object" && Object.keys(m).length && !Object.keys(this.moves.get(hash)).length) { this.moves.set(hash, m); cx.notify(); }
+        } catch { /* no file: nothing moved */ }
+      });
+    }
+    const m = this.moves.get(hash);
+    if (this.moved?.base === base && this.moved.m === m) return this.moved.out;
+    const out = applyMoves(base, m);
+    this.moved = { base, m, out };
+    return out;
+  }
+
+  saveMoves(hash) {
+    if (checking()) return;
+    const m = this.moves.get(hash) ?? {};
+    const path = movesFile(hash);
+    (async () => {
+      try {
+        await exec("mkdir", ["-p", cacheDir()]);
+        if (!Object.keys(m).length) { await exec("rm", ["-f", path]); return; }
+        await writeTextFile(path, JSON.stringify(m), await readTextFile(path).catch(() => null));
+      } catch { /* positions are a convenience */ }
+    })();
+  }
+
+  // The selected tables of the drawing on screen.
+  selected() {
+    return this.selection.hash && this.selection.hash === this.cache?.hash ? this.selection.ids : new Set();
+  }
+
+  select(ids, cx) {
+    this.selection = { hash: this.cache?.hash ?? null, ids: new Set(ids) };
+    cx.notify();
+  }
+
+  // Esc: drop the selection first. True when there was one.
+  clearSelection(cx) {
+    if (!this.selected().size) return false;
+    this.select([], cx);
+    return true;
+  }
+
+  // A table was let go: keep its place in the drawing's moves file.
+  endBoxDrag(cx) {
+    const m = this.boxDrag;
+    this.boxDrag = null;
+    if (m?.moved) { this.saveMoves(m.hash); cx.notify(); }
+  }
+
+  // Put every table back where the layout drew it.
+  resetMoves(cx) {
+    const hash = this.cache?.hash;
+    if (!hash) return;
+    this.moves.set(hash, {});
+    this.saveMoves(hash);
+    cx.notify();
   }
 
   layeredFor(set, tables, links) {
@@ -207,6 +289,15 @@ export class Diagram {
     const k = this.zoom / old;
     this.pan = { x: (this.pan.x + a.x) * k - a.x, y: (this.pan.y + a.y) * k - a.y };
     cx.notify();
+  }
+
+  // Space down and up, from the view's key handlers. True when the key was for the diagram.
+  spaceKey(down, cx) {
+    if (this.space === down) return true;
+    this.space = down;
+    if (!down && this.drag) this.drag = null;
+    cx.notify();
+    return true;
   }
 
   // Back from one table with its neighbours to the whole database. True when there was something to leave.
@@ -299,7 +390,7 @@ export class Diagram {
     const res = info?.result;
     const status = info?.progress != null
       ? `${info.style === "clustered" ? "Clustering" : "Untangling"}…${info.progress < 0 ? "" : ` ${Math.round(info.progress * 100)}%`}`
-      : res ? `${res.crossings ?? countCrossings(res.routes)} crossings` : "";
+      : res ? `${res.crossings ?? countCrossings(res.routes)} crossings${this.selected().size ? ` · ${this.selected().size} selected` : ""}` : "";
     return h_flex().h(40).flex_none().px(10).gap(6).items_center().border_b(1).border_color(t.border)
       .child(button("dbx-dg-untangled", "Untangled", "Tables placed so that lines cross as little as possible", (cx) => { this.style = "untangled"; this.cache = null; cx.notify(); }, info?.style === "untangled"))
       .child(button("dbx-dg-clustered", "Clustered", "Tables with one link sit next to their neighbour; the rest is untangled", (cx) => { this.style = "clustered"; this.cache = null; cx.notify(); }, info?.style === "clustered"))
@@ -321,6 +412,7 @@ export class Diagram {
       .child(div().flex_1().min_w(0).flex().justify_end().text_size(11).text_color(t.muted)
         .tooltip(info ? `${info.count} tables · ${info.linkCount} foreign keys · ${status}` : "")
         .child(div().truncate().child(info ? `${info.count} tables · ${info.linkCount} links · ${status}` : "")))
+      .when(Boolean(res?.moved), (e) => e.child(button("dbx-dg-reset-moves", "Reset positions", `Put the ${res.moved} moved table${res.moved === 1 ? "" : "s"} back where the layout drew ${res.moved === 1 ? "it" : "them"}`, (cx) => this.resetMoves(cx))))
       .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
       .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }));
   }
@@ -414,20 +506,47 @@ export class Diagram {
       const [sx, sy] = r.points[0];
       // A dot marks the foreign key end; a bar marks the referenced end.
       target.push(div().absolute().left(X(ex) - 3 * z).top(X(ey) - 3 * z).w(6 * z).h(6 * z).rounded(3 * z).bg(color));
-      target.push(div().absolute().left(X(sx) + 3 * z).top(X(sy) - 5 * z).w(2 * z).h(10 * z).bg(color));
+      const out = r.points[1] && r.points[1][0] < sx ? -1 : 1; // which way the line leaves the box
+      target.push(div().absolute().left(X(sx) + (out > 0 ? 3 : -5) * z).top(X(sy) - 5 * z).w(2 * z).h(10 * z).bg(color));
     }
+    // Tables move on a finished drawing (not while the search runs), and not while Space is held.
+    const editable = Boolean(this.cache?.hash);
+    const moving = this.boxDrag?.moved ? this.boxDrag.id : null;
+    const selected = this.selected();
     const boxes = res.boxes.map((b) => {
       const tb = res.tables.get(b.id);
       const isFocus = b.id === focus;
       const isHover = b.id === this.hover;
+      const isSelected = selected.has(b.id);
       const shown = tb.columns.slice(0, BOX.maxRows);
       const more = tb.columns.length - shown.length;
       return v_flex().id(`dbx-box-${b.id}`).absolute().left(X(b.x)).top(X(b.y)).w(b.w * z).h(b.h * z)
-        .rounded(6 * z).border(isFocus ? 2 : 1).border_color(isFocus || isHover ? t.accent : t.border).bg(t.surface).overflow_hidden()
-        .cursor_pointer()
+        .rounded(6 * z).border(isFocus || isSelected ? 2 : 1).border_color(isFocus || isHover || isSelected ? t.accent : t.border).bg(isSelected ? t.selected : t.surface).overflow_hidden()
+        .when(!this.space && !moving, (e) => e.cursor_pointer())
+        .when(this.space && !this.drag?.moved, (e) => e.cursor_grab())
+        .when(Boolean(this.drag?.moved) || moving === b.id, (e) => e.cursor_grabbing())
+        .on_mouse_down("left", (e) => {
+          if (this.space || !editable || e.modifiers?.shift) return;
+          // A selected table takes the whole selection with it; another table moves alone.
+          const ids = selected.has(b.id) ? [...selected] : [b.id];
+          const from = Object.fromEntries(res.boxes.filter((x) => ids.includes(x.id)).map((x) => [x.id, { x: x.x, y: x.y }]));
+          this.boxDrag = { id: b.id, hash: this.cache.hash, x: e.position.x, y: e.position.y, from, moved: false };
+        })
         .on_hover((h, cx) => { const next = h ? b.id : this.hover === b.id ? null : this.hover; if (next !== this.hover) { this.hover = next; cx.notify(); } })
-        .tooltip(`${tb.label} · ${tb.columns.length} columns. Click to open.`)
-        .on_click((_e, cx) => { if (this.dragged) return; view.openFromDiagram(tb, cx); })
+        .tooltip(`${tb.label} · ${tb.columns.length} columns. Click to open${editable ? ", drag to move" : ""}.`)
+        .on_click((e, cx) => {
+          if (this.dragged || this.space) return;
+          // Shift+click adds the table to the selection or takes it out; a plain click opens it.
+          if (e.modifiers?.shift) {
+            if (!editable) return;
+            const ids = new Set(selected);
+            if (ids.has(b.id)) ids.delete(b.id); else ids.add(b.id);
+            this.select(ids, cx);
+            return;
+          }
+          if (selected.size && !selected.has(b.id)) this.select([], cx);
+          view.openFromDiagram(tb, cx);
+        })
         .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
           .child(div().min_w(0).truncate().font_semibold().text_size(12 * z).child(tb.partitions ? tb.label.replace(/ · \d+ partitions?$/, "") : tb.label))
           .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`))))
@@ -441,20 +560,74 @@ export class Diagram {
     this.lastArea = a;
     const cw = (res.width + MARGIN * 2) * z;
     const ch = (res.height + MARGIN * 2) * z;
+    // A table picked in the list: put its box in the middle (the clamp keeps the drawing on screen).
+    if (this.reveal) {
+      const b = res.boxes.find((x) => x.id === this.reveal);
+      if (b) this.pan = { x: X(b.x + b.w / 2) - a.w / 2, y: X(b.y + b.h / 2) - a.h / 2 };
+      this.reveal = null;
+    }
     this.clampPan(a, cw, ch);
     // Event positions are window px; the drawing is in script px.
     const px = (v) => v / (settings().zoom || 1);
     const local = (e) => (e.local_position ? { x: px(e.local_position.x), y: px(e.local_position.y) } : undefined);
-    // Drag with the left button to move the drawing; the wheel moves it too (Shift: sideways).
+    // A pointer position in drawing coordinates.
+    const at = (e) => { const l = local(e); return l ? { x: (l.x + this.pan.x) / z - MARGIN, y: (l.y + this.pan.y) / z - MARGIN } : null; };
+    const q = this.marquee?.moved ? this.marquee : null;
+    const marquee = q ? [
+      div().absolute().left(X(Math.min(q.x1, q.x2))).top(X(Math.min(q.y1, q.y2))).w(Math.abs(q.x2 - q.x1) * z).h(Math.abs(q.y2 - q.y1) * z).bg(t.accent).opacity(0.12),
+      div().absolute().left(X(Math.min(q.x1, q.x2))).top(X(Math.min(q.y1, q.y2))).w(Math.abs(q.x2 - q.x1) * z).h(Math.abs(q.y2 - q.y1) * z).border_1().border_color(t.accent),
+    ] : [];
+    // Hold Space and drag with the left button to move the drawing, as in Figma; the wheel moves it too
+    // (Shift: sideways). The canvas takes the keyboard when the pointer comes in, so Space reaches it,
+    // unless an input box has it.
+    const typing = () => Object.values(view.typing ?? {}).some(Boolean);
     return div().id("dbx-diagram").relative().w(a.w).h(a.h).flex_none().overflow_hidden().bg(t.canvas)
       .when(Boolean(this.drag?.moved), (e) => e.cursor_grabbing())
-      .when(!this.drag?.moved, (e) => e.cursor_grab())
+      .when(this.space && !this.drag?.moved, (e) => e.cursor_grab())
+      .on_hover((h) => { if (h && !typing() && !view.handle?.is_focused()) view.handle?.focus(); })
       .on_mouse_down("left", (e, cx) => {
-        view.handle?.focus();
         this.dragged = false;
+        // A Space press that went elsewhere leaves no key-up here: trust it only while the view has the keyboard.
+        if (this.space && view.handle && !view.handle.is_focused()) { this.space = false; cx.notify(); }
+        if (!this.space) {
+          if (!typing()) view.handle?.focus();
+          // On the empty canvas, a drag draws a selection box (Shift: adds to the selection).
+          if (!this.boxDrag && editable) {
+            const p = at(e);
+            if (p) this.marquee = { x1: p.x, y1: p.y, x2: p.x, y2: p.y, moved: false, add: Boolean(e.modifiers?.shift), before: [...this.selected()] };
+          }
+          return;
+        }
         this.drag = { x: e.position.x, y: e.position.y, px: this.pan.x, py: this.pan.y, moved: false };
       })
       .on_window_mouse_move((e, cx) => {
+        const m = this.boxDrag;
+        if (m) {
+          if (e.pressed_button !== "left") { this.endBoxDrag(cx); return; }
+          const dx = px(e.position.x - m.x);
+          const dy = px(e.position.y - m.y);
+          if (!m.moved && Math.hypot(dx, dy) < 4) return;
+          m.moved = true;
+          this.dragged = true;
+          const all = { ...(this.moves.get(m.hash) ?? {}) };
+          for (const [id, p] of Object.entries(m.from)) all[id] = { x: Math.round(p.x + dx / this.zoom), y: Math.round(p.y + dy / this.zoom) };
+          this.moves.set(m.hash, all);
+          cx.notify();
+          return;
+        }
+        const q = this.marquee;
+        if (q) {
+          if (e.pressed_button !== "left") { this.marquee = null; cx.notify(); return; }
+          const p = at(e);
+          if (!p) return;
+          if (!q.moved && Math.hypot((p.x - q.x1) * this.zoom, (p.y - q.y1) * this.zoom) < 4) return;
+          q.moved = true;
+          q.x2 = p.x;
+          q.y2 = p.y;
+          const hit = boxesInRect(res.boxes, q);
+          this.select(q.add ? [...q.before, ...hit] : hit, cx);
+          return;
+        }
         const d = this.drag;
         if (!d) return;
         if (e.pressed_button !== "left") { this.drag = null; cx.notify(); return; }
@@ -467,6 +640,14 @@ export class Diagram {
         cx.notify();
       })
       .on_window_mouse_up("left", (_e, cx) => {
+        if (this.boxDrag) { this.endBoxDrag(cx); return; }
+        if (this.marquee) {
+          const q = this.marquee;
+          this.marquee = null;
+          // A press on the empty canvas that did not draw a box clears the selection.
+          if (!q.moved && !q.add) this.select([], cx); else cx.notify();
+          return;
+        }
         if (!this.drag) return;
         const moved = this.drag.moved;
         this.drag = null;
@@ -488,7 +669,7 @@ export class Diagram {
       })
       .on_pinch((e, cx) => { this.setZoom(this.zoom * (1 + e.delta), cx, local(e)); cx.stop_propagation(); })
       .child(div().absolute().left(-this.pan.x).top(-this.pan.y).w(cw).h(ch)
-        .children(lines).children(boxes).children(hotLines));
+        .children(lines).children(boxes).children(hotLines).children(marquee));
   }
 }
 

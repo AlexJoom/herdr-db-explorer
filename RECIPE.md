@@ -36,7 +36,8 @@ structure or an SQL editor for the picked table or database.
 
 - **Diagram.** A 40px toolbar: **All tables**, **Around <table>** (when a table is picked), zoom
   − / 100% / + / **Fit**, "37 tables · 36 foreign keys" and **Load again**. Below it a canvas on the
-  theme `canvas` color. A left-button drag moves the drawing (grab cursor); the wheel moves it too,
+  theme `canvas` color. Space + left-button drag moves the drawing (grab cursor while Space is held,
+  as in Figma); the wheel moves it too,
   Shift+wheel sideways, Ctrl+wheel zooms around the pointer. A drawing smaller than the canvas sits in
   the middle. Each table is a box on `surface` with a 28px header on
   `raised` (the focused table: `selected` header and a 2px accent border), then up to 14 rows of 20px:
@@ -69,7 +70,10 @@ structure or an SQL editor for the picked table or database.
   **Allow changes**. Reads in the SQL tab get `sql_select_limit=1000` on MySQL.
 - A write on MySQL appends `SELECT ROW_COUNT() AS affected_rows`; on PostgreSQL the command tag
   ("DELETE 3") shows as the result. After a write, the table list loads again.
-- Picking a database opens the SQL tab; picking a table opens Data (or stays on Structure).
+- Picking a database opens the SQL tab; picking a table opens Data (or stays on Structure). In the
+  Diagram tab, picking a base table stays there and sets `diagram.reveal`: at the next drawing the
+  canvas pans so that table's box is in the middle (the zoom stays; the clamp keeps the drawing on
+  screen). A view still opens Data. A click on a box in the diagram does not pan.
   The SQL text is kept in `localStorage` per container and database.
 - Props: `container`, `database`, `table`, `tab`, `sql` open that place directly; `signin` opens the
   sign-in form for `container`; `diagram`
@@ -128,9 +132,29 @@ structure or an SQL editor for the picked table or database.
   new tab to use it." with **Open a new tab** (`run("tab.new", …)`). A mod folder that is a symbolic link
   gets no Update button; the text says to run `git pull` in the link's target.
 
+- Moving tables (`moves.js`): a left-button drag on a box (without Space, 4 px before it counts) sets
+  that table's {x, y} in `diagram.moves` for the drawing's key (`<style>-<schema hash>`) and saves it on
+  release to `layouts/<key>.moves.json`. `applyMoves` puts the moved boxes there (never above or left
+  of 0) and draws their lines again: parent side → middle vertical → child side when the boxes are
+  apart sideways, else round the right sides 24 px out; self loops move with the box; the crossings are
+  counted again. The other lines stay as the layout drew them. Boxes move only on a finished drawing,
+  not while the search runs. **Reset positions** (toolbar, when tables are moved) clears the file. The
+  bar at the referenced end sits on the side the line leaves. A moved table does not make Fit run.
+- Selection: a left-button drag on the empty canvas (no Space) draws a selection box (accent border,
+  accent fill at 12%); every box it touches (`boxesInRect`) is selected while it grows; Shift keeps the
+  earlier selection. Selected boxes: 2px accent border, `selected` background. Shift+click on a box adds
+  or removes it (and does not open it). A drag on a selected box moves all selected boxes; a drag on
+  another box moves it alone. A plain click on an unselected box clears the selection and opens the
+  table. A press on the empty canvas without a drag, or Esc, clears the selection (Esc first clears the
+  selection, then leaves Around). The selection belongs to one drawing; the toolbar adds "· 3 selected".
+
 - Diagram moving: the canvas is `overflow_hidden` with the drawing in an absolute div at
-  (−pan.x, −pan.y). A left-button drag moves it (4 px before it counts; then a click on a box does not
-  open the table); `on_window_mouse_move` follows the pointer outside the canvas and
+  (−pan.x, −pan.y). Hold Space, then a left-button drag moves it; while Space is held, a click on a box
+  does not open the table. Space comes from the root's `on_key_down`/`on_key_up` (`key === "space"`),
+  only in the Diagram tab and only when no input box or the SQL editor has the keyboard; any Space
+  key-up clears it. The canvas focuses the view's handle when the pointer comes in (unless an input
+  has the keyboard), so Space reaches it; a press while the view does not have the keyboard clears a
+  stale Space. `on_window_mouse_move` follows the pointer outside the canvas and
   `on_window_mouse_up` ends the drag. The wheel moves it, Shift+wheel sideways, Ctrl+wheel and pinch
   zoom around the pointer, the toolbar zoom around the middle. A drawing smaller than the canvas sits in
   the middle. Esc in the Diagram tab, or the ✕ after **Around**, goes back to all tables.

@@ -3,6 +3,17 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.5.0 (2026-11-28)
+
+- **Hold Space and drag to move the diagram**, as in Figma. The pointer shows a hand while Space is
+  held. (In 1.4.0, any drag moved the diagram.)
+- **Drag a table to move it.** Its lines are drawn again, and the crossing count changes with it.
+  The positions are kept per drawing. **Reset positions** puts the tables back.
+- **Select several tables and move them together.** Drag on an empty part of the diagram to draw a
+  selection box, or Shift+click tables. Esc clears the selection.
+- **Find a table in the diagram.** In the Diagram tab, a click on a table in the sidebar keeps the
+  diagram and moves that table to the middle. Before, it opened the Data tab.
+
 ## 1.4.0 (2026-11-28)
 
 - **Drag to move the diagram.** Hold the left mouse button and drag. The wheel moves it too
