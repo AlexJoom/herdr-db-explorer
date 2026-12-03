@@ -1,6 +1,6 @@
 {
   "name": "herdr-db-explorer",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "private": true,
   "type": "module",
   "description": "A database browser mod for the Herdr app: MySQL, MariaDB and PostgreSQL in Docker containers.",
