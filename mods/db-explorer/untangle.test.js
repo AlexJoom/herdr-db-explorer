@@ -102,3 +102,33 @@ test("box titles keep the partition count when the name shortens", async () => {
   assert.match(title, /… · 10 partitions$/);
   assert.equal(boxTitle({ label: "users", partitions: null }, 300), "users");
 });
+
+test("countCrossings gives the same count as comparing every pair", async () => {
+  const { countCrossings } = await import("./untangle.js");
+  const slow = (routes) => {
+    const H = [], V = [];
+    routes.forEach((r, k) => {
+      if (r.from === r.to) return;
+      for (let i = 0; i < r.points.length - 1; i++) {
+        const [x1, y1] = r.points[i], [x2, y2] = r.points[i + 1];
+        if (y1 === y2 && x1 !== x2) H.push([Math.min(x1, x2), Math.max(x1, x2), y1, k]);
+        else if (x1 === x2 && y1 !== y2) V.push([x1, Math.min(y1, y2), Math.max(y1, y2), k]);
+      }
+    });
+    let n = 0;
+    for (const h of H) for (const v of V) if (h[3] !== v[3] && v[0] > h[0] + 0.5 && v[0] < h[1] - 0.5 && h[2] > v[1] + 0.5 && h[2] < v[2] - 0.5) n++;
+    return n;
+  };
+  let seed = 3;
+  const rnd = (m) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % m; };
+  for (let round = 0; round < 20; round++) {
+    const routes = Array.from({ length: 40 }, (_, k) => {
+      // Orthogonal lines on a coarse grid, so that ends meet and lines touch as well as cross.
+      let x = rnd(30) * 10, y = rnd(30) * 10;
+      const points = [[x, y]];
+      for (let i = 0; i < 4; i++) { if (i % 2) y = rnd(30) * 10; else x = rnd(30) * 10; points.push([x, y]); }
+      return { from: `a${k}`, to: k % 9 ? `b${k}` : `a${k}`, points };
+    });
+    assert.equal(countCrossings(routes), slow(routes));
+  }
+});

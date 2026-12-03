@@ -136,7 +136,8 @@ click **Stop checking**.
 
 You need Docker and the Herdr app. Two programs are optional:
 
-- **Node.js or Bun** makes the diagram layouts faster and keeps the window free while they run.
+- **Node.js or Bun** makes the diagram layouts faster and keeps the window free while they run. A
+  diagram of more than about 50 tables needs one of them.
 - **secret-tool** lets the sign-in form remember passwords in your system keyring
   (`sudo apt install libsecret-tools`; Fedora `sudo dnf install libsecret`; Arch `sudo pacman -S libsecret`).
   Without it, typed sign-ins work and are forgotten when the tab closes.

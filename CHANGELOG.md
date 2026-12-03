@@ -3,6 +3,12 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.8.1 (2026-12-03)
+
+- **Large diagrams no longer freeze.** A database with many links, such as 64 tables around one
+  table, stopped with "This view could not be re-rendered". The quick layout of more than 20 tables
+  now runs in Node.js or Bun, and the count of crossing lines is 8 times faster.
+
 ## 1.8.0 (2026-12-03)
 
 - **Minimize a table, or show all its columns.** In the diagram, click **−** in a table's title to

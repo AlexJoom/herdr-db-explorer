@@ -48,9 +48,19 @@ export function countCrossings(routes) {
       else if (x1 === x2 && y1 !== y2) V.push([x1, Math.min(y1, y2), Math.max(y1, y2), k]);
     }
   });
+  // Verticals sorted by x: each horizontal looks only at the verticals between its ends. Comparing
+  // every pair took seconds in the app's script engine for a few hundred lines.
+  V.sort((a, b) => a[0] - b[0]);
+  const vx = V.map((v) => v[0]);
   let n = 0;
-  for (const h of H) for (const v of V) {
-    if (h[3] !== v[3] && v[0] > h[0] + 0.5 && v[0] < h[1] - 0.5 && h[2] > v[1] + 0.5 && h[2] < v[2] - 0.5) n++;
+  for (const h of H) {
+    let lo = 0;
+    let hi = vx.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (vx[mid] > h[0] + 0.5) hi = mid; else lo = mid + 1; }
+    for (let i = lo; i < V.length && vx[i] < h[1] - 0.5; i++) {
+      const v = V[i];
+      if (h[3] !== v[3] && h[2] > v[1] + 0.5 && h[2] < v[2] - 0.5) n++;
+    }
   }
   return n;
 }

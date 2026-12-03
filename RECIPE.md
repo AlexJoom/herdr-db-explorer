@@ -104,6 +104,11 @@ structure or an SQL editor for the picked table or database.
   "logs_logevent · 28 partitions". Foreign keys between partitions (inherited copies) are left out.
 - Around: the level buttons 1, 2, 3 beside "Around <table>" (tooltip: how many tables that level
   holds) switch to that many levels of neighbours; a click on a box makes it the centre.
+- The quick (layered) layout: in the window for up to 20 tables; for more, `untangle-cli.mjs` with the
+  style `layered` makes it in Node.js or Bun, and the canvas shows "Drawing 64 tables…" until it is
+  ready (in the window as a last try when there is no runtime). A finished untangled or clustered drawing
+  in the cache needs no quick layout. `countCrossings` sorts the verticals by x and tests each horizontal
+  only against the verticals between its ends.
 - Diagram data: all columns of the base tables and all foreign keys of the database, in two queries.
   "Around" is the default when a table is picked and the database has more than 40 tables; "All" with
   more than 120 tables asks first. Layout (`diagram.js`): break cycles with a depth-first search;
@@ -265,6 +270,9 @@ structure or an SQL editor for the picked table or database.
 - The diagram's scroll area needs an explicit width and height; with only `flex_1()` nothing shows.
 - Normalise y by the smallest y, not by min(0, …): the neighbour pull can move the whole stack down.
 - A mod folder linked with `ln -s` does not reload copies that are already open. Open a new tab.
+- Herdr stops mod script that runs longer than about 50 ms at a time, in `render` and in `cx.spawn`
+  tasks alike ("This view could not be re-rendered … interrupted"). The window's script engine is about
+  3 times slower than Node.js. Keep each piece of work in the window short. Run large layouts outside.
 
 ## Done when
 

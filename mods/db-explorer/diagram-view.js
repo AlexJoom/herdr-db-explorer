@@ -17,6 +17,9 @@ const UNTANGLE_BUDGET = 15000;
 const ROWS_FROM_ZOOM = 0.3;
 const TOOLBAR_H = 52;
 const MENU_W = 230;
+// Herdr stops a script that runs longer than about 50 ms at a time, in render and in tasks alike.
+// The quick layout of more tables than this runs outside the window (Node.js or Bun).
+const WINDOW_LAYOUT_MAX = 20;
 
 // A short, stable key for a schema, so a finished drawing can be kept and reused.
 function schemaHash(tables, links) {
@@ -56,6 +59,8 @@ export class Diagram {
     this.cache = null;
     this.depth = 1; // levels of neighbours in "Around"
     this.style = "auto"; // auto | untangled | clustered | layered; auto: clustered for all tables, untangled around one
+    this.layered = new Map(); // layout key → the quick layout
+    this.layering = new Set(); // layout keys whose quick layout is made outside the window
     this.jobs = new Map(); // cache key → running search
     this.done = new Map(); // cache key → finished drawing
     this.fitPending = true;
@@ -147,12 +152,13 @@ export class Diagram {
     let progress = null;
     let hash = null;
     if (!tooMany) {
-      const layered = this.layeredFor(set, tables, links);
-      result = layered;
       hash = `${style}${this.columns === "some" ? "" : `-${this.columns}`}-${schemaHash(tables, links)}`;
-      if (style !== "layered") {
-        if (finished) result = finished.result;
-        else { this.untangle(run, hash, tables, links, cx); progress = this.jobs.get(run)?.progress ?? -1; }
+      if (style !== "layered" && finished) result = finished.result;
+      else {
+        if (style !== "layered") { this.untangle(run, hash, tables, links, cx); progress = this.jobs.get(run)?.progress ?? -1; }
+        result = this.layeredFor(set, tables, links, cx);
+        // Not drawn yet: say so, and keep nothing, so the next render looks again.
+        if (!result) return { key: cacheKey, mode, style, run, pending: true, result: null, count: tables.length, linkCount: links.length, progress };
       }
     }
     if (this.cache?.base !== result) this.fitPending = true;
@@ -330,14 +336,32 @@ export class Diagram {
     cx.notify();
   }
 
-  layeredFor(set, tables, links) {
-    this.layered ??= new Map();
-    if (!this.layered.has(set)) {
+  // The quick layout, or null while it is made outside the window.
+  layeredFor(set, tables, links, cx) {
+    if (this.layered.has(set)) return this.layered.get(set);
+    if (tables.length <= WINDOW_LAYOUT_MAX) {
       const res = layout(tables, links);
       res.crossings = countCrossings(res.routes);
       this.layered.set(set, res);
+      return res;
     }
-    return this.layered.get(set);
+    if (this.layering.has(set) || checking()) return null;
+    this.layering.add(set);
+    cx.spawn(async (cx) => {
+      await cx.sleep(0);
+      let res = await runOutside(tables, links, null, cx, "layered").catch(() => null);
+      if (res) res.tables = new Map(tables.map((t) => [t.id, t]));
+      else {
+        // No Node.js or Bun: try in the window. Herdr can stop this for a large database.
+        res = layout(tables, links);
+        await cx.sleep(0);
+        res.crossings = countCrossings(res.routes);
+      }
+      this.layered.set(set, res);
+      this.layering.delete(set);
+      cx.notify();
+    });
+    return null;
   }
 
   async restore(hash, tables) {
@@ -366,7 +390,7 @@ export class Diagram {
         cx.notify();
         return;
       }
-      let result = await untangleOutside(tables, links, job, cx, style).catch(() => null);
+      let result = await runOutside(tables, links, job, cx, style).catch(() => null);
       if (!result) {
         job.progress = 0;
         const u = (style === "clustered" ? createClusterer : createUntangler)(tables, links, { budget: UNTANGLE_BUDGET });
@@ -507,6 +531,7 @@ export class Diagram {
     const res = info?.result;
     const status = info?.progress != null
       ? `${info.style === "clustered" ? "Clustering" : "Untangling"}…${info.progress < 0 ? "" : ` ${Math.round(info.progress * 100)}%`}`
+      : info?.pending ? "Drawing…"
       : res ? `${res.crossings ?? countCrossings(res.routes)} crossings${this.selected().size ? ` · ${this.selected().size} selected` : ""}` : "";
     const setStyle = (style) => (cx) => { this.style = style; this.cache = null; cx.notify(); };
     // A COLUMNS choice also puts back the tables changed one by one.
@@ -617,6 +642,7 @@ export class Diagram {
       cx.spawn(async (cx) => { await cx.sleep(0); this.exportImage(view, cx); });
     }
     const job = info.progress != null ? this.jobs.get(info.run) : null;
+    if (info.pending) return wrap(job ? div().relative().flex_1().min_h(0).child(this.working(view, t, job)) : center(`Drawing ${info.count} tables…`), info);
     if (job) return wrap(div().relative().flex_none().child(div().opacity(0.22).child(this.canvas(view, t, conn, info.result, focus))).child(this.working(view, t, job)), info);
     return wrap(this.canvas(view, t, conn, info.result, focus), info);
   }
@@ -933,7 +959,8 @@ async function findRuntime() {
   return runtime;
 }
 
-async function untangleOutside(tables, links, job, cx, style) {
+// Runs a layout in Node.js or Bun: an untangle search (with `job` for its progress) or the quick layout.
+async function runOutside(tables, links, job, cx, style) {
   const bin = await findRuntime();
   if (!bin) return null;
   const work = `${appHome()}/data/db-explorer`;
@@ -944,8 +971,8 @@ async function untangleOutside(tables, links, job, cx, style) {
   await writeTextFile(file, JSON.stringify({ tables, links }), null);
   const cli = `${appHome()}/mods/db-explorer/untangle-cli.mjs`;
   // Read the progress the other process writes, until it ends.
-  let running = true;
-  cx.spawn(async (cx) => {
+  let running = Boolean(job);
+  if (job) cx.spawn(async (cx) => {
     while (running) {
       await cx.sleep(400);
       const text = await readTextFile(progress).catch(() => null);
