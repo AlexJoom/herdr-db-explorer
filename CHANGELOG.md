@@ -9,6 +9,11 @@ The version in `mods/db-explorer/mod.json` is the version of the files.
   stopped at 100 %. Now it runs in Node.js or Bun again.
 - The quick layout of a large database comes complete from Node.js or Bun. Before, its output was
   cut at 64 KiB.
+- **Load again shows new tables.** Before, the diagram kept the old drawing until you opened the tab
+  again. The sidebar's refresh button and a statement in the SQL tab that changes the database now
+  also make the diagram read the tables again.
+- **Full screen diagram.** **Full screen** in the diagram bar hides the sidebar and the tabs. Esc or
+  **Exit full screen** goes back.
 
 ## 1.8.1 (2026-12-03)
 
