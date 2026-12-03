@@ -250,6 +250,8 @@ export default class DbExplorer extends View {
       for (const [db, ds] of Object.entries(cs.dbs ?? {})) if (ds.tables) this.loadTables(conn, db, cx);
     }
     if (this.sel?.table) this.openTable(this.sel, cx);
+    this.diagram.invalidate();
+    if (this.tab === "diagram" && this.sel) this.diagram.load(this.conn(this.sel.connId), this.sel.db, runSql, cx);
     cx.notify();
   }
 
@@ -518,6 +520,8 @@ export default class DbExplorer extends View {
   refreshTablesQuietly(conn, cx) {
     const ds = this.open[conn.id]?.dbs?.[this.sel.db];
     if (ds?.tables) this.loadTables(conn, this.sel.db, cx);
+    // A statement can add or change tables: the diagram reads them again when it shows next.
+    this.diagram.invalidate(`${conn.id}/${this.sel.db}`);
   }
 
   queryTable(cx) {
@@ -565,7 +569,7 @@ export default class DbExplorer extends View {
     const k = e.keystroke;
     if ((k === "ctrl-enter" || k === "cmd-enter") && this.tab === "sql") { this.runQuery(cx); cx.stop_propagation(); return; }
     if (e.key === "escape") {
-      if (this.tab === "diagram" && (this.diagram.closeMenu(cx) || this.diagram.closeHelp(cx) || this.diagram.clearSelection(cx) || this.diagram.exitAround(cx))) { cx.stop_propagation(); return; }
+      if (this.tab === "diagram" && (this.diagram.closeMenu(cx) || this.diagram.closeHelp(cx) || this.diagram.clearSelection(cx) || this.diagram.exitAround(cx) || this.diagram.exitFull(cx))) { cx.stop_propagation(); return; }
       const grid = this.activeGrid();
       if (grid?.selected !== null && grid?.selected !== undefined) { grid.selected = null; cx.stop_propagation(); cx.notify(); }
     }
@@ -1121,18 +1125,18 @@ export default class DbExplorer extends View {
     const main = this.signin ? this.signinView(t) : !this.sel
       ? this.welcome(t)
       : v_flex().flex_1().min_w(0).h_full().min_h(0)
-        .child(this.header(t))
-        .child(this.tabs(t))
+        .when(!(this.tab === "diagram" && this.diagram.full), (e) => e.child(this.header(t)).child(this.tabs(t)))
         .child(this.tab === "data" && this.sel.table ? this.dataView(t)
           : this.tab === "structure" && this.sel.table ? this.structureView(t)
             : this.tab === "diagram" ? this.diagram.render(this, t, cx)
               : this.sqlView(t));
+    const full = this.sel && this.tab === "diagram" && this.diagram.full;
     return h_flex().id("dbx").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => { this.size = size; cx.notify(); })
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.onKey(e, cx))
       .on_key_up((e, cx) => { this.diagramSpace(e, false, cx); })
-      .child(this.sidebar(t, busy))
+      .when(!full, (e) => e.child(this.sidebar(t, busy)))
       .child(main);
   }
 }

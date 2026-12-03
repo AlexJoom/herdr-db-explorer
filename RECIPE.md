@@ -56,10 +56,18 @@ structure or an SQL editor for the picked table or database.
   in Around; tooltips say what each level adds and how many tables it holds); ZOOM − /
   37% / + / **Fit**; before ZOOM, COLUMNS **Titles** / **First 14** / **All**; then "57 tables · 61 links · 14 crossings" (it shortens when the pane is narrow;
   the tooltip shows it all and says what a crossing is) (or "Untangling… 40%"); **Reset positions**
-  (when tables are moved), **Export**, **Load again** and **?**. **?** opens a help card over the top
+  (when tables are moved), **Export**, **Load again**, **Full screen** and **?**. **Load again** reads the
+  columns and foreign keys again. Each read of a database gets a new key ("conn/db#epoch.gen") in the
+  in-memory caches (finished searches, quick layouts, level counts), so a drawing of the old tables is
+  never used again; the old entries are dropped. The sidebar's refresh button marks all databases to
+  read again (and reloads the diagram when it shows); a statement in the SQL tab that changes data
+  marks its database, and the diagram reads it again when it shows next. **Full screen** (lit when on)
+  hides the sidebar, the header and the tabs, so the diagram and its bar fill the tab; it becomes
+  **Exit full screen**. A mod cannot make the OS window full screen, so this is the pane only.
+  **?** opens a help card over the top
   right of the canvas (470px, `popover`, as tall as the canvas allows, scrolls): what each option and
   each mouse action does, and what the line ends mean; ✕ or Esc closes it (Esc closes the card first,
-  then clears the selection, then leaves Around). The `help: true` prop opens it. Below 30% zoom the
+  then clears the selection, then leaves Around, then leaves full screen). The `help: true` prop opens it. Below 30% zoom the
   boxes show only their titles.
 
 ## How it behaves
@@ -185,7 +193,7 @@ structure or an SQL editor for the picked table or database.
   name**, then **Minimize** ("title only"; **Show columns** on a minimized box) and **Show all columns**
   (with the number of columns; **Show fewer columns** when all show; dim when nothing more shows), each
   with "(3 tables)" when several are selected, then **Reset position** (dim unless the table was moved). A press outside, Esc or an action closes it. Esc order: menu, help card,
-  selection, Around. Before an action picks a table, `pinMode()` turns `auto` into the mode on screen, so
+  selection, Around, full screen. Before an action picks a table, `pinMode()` turns `auto` into the mode on screen, so
   picking a table (here or in the sidebar) never switches the view to Around by itself.
 - Selection: a left-button drag on the empty canvas (no Space) draws a selection box (accent border,
   accent fill at 12%); every box it touches (`boxesInRect`) is selected while it grows; Shift keeps the

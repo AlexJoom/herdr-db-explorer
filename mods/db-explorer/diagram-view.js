@@ -76,12 +76,18 @@ export class Diagram {
     this.space = false; // Space is held: a drag moves the drawing, as in Figma
     this.columns = "some"; // what every box shows: min (titles) | some (the first 14 columns) | all
     this.shows = new Map(); // drawing key → { tableId: "min" | "some" | "all" }, one table changed by hand
+    this.gens = new Map(); // "conn/db" → how many times its tables were read again
+    this.epoch = 0; // how many times the tables of all databases were read again
   }
 
   // Loads the columns and foreign keys of a database once; `run` executes SQL there.
   load(conn, db, run, cx, force = false) {
     const key = `${conn.id}/${db}`;
-    if (!force && this.key === key && (this.input || this.loading)) return;
+    if (force) this.invalidate(key);
+    const inputKey = `${key}#${this.epoch}.${this.gens.get(key) ?? 0}`;
+    if (this.key === key && this.loadKey === inputKey && (this.input || this.loading)) return;
+    const token = (this.loads = (this.loads ?? 0) + 1);
+    this.loadKey = inputKey;
     this.key = key;
     this.input = null;
     this.cache = null;
@@ -93,15 +99,27 @@ export class Diagram {
           run(conn, db, L.allColumnsSql(conn.engine, db)),
           run(conn, db, L.foreignKeysSql(conn.engine, db, null)),
         ]);
-        if (this.key !== key) return;
+        if (this.loads !== token) return;
         this.input = L.diagramInput(conn.engine, cols, fks);
+        this.inputKey = inputKey;
+        // Drop the drawings of the tables read before.
+        for (const map of [this.done, this.layered, this.levels ?? new Map()]) {
+          for (const k of map.keys()) if (k.startsWith(`${key}#`) && !k.startsWith(`${inputKey}|`)) map.delete(k);
+        }
       } catch (e) {
-        if (this.key !== key) return;
+        if (this.loads !== token) return;
         this.error = String(e?.message ?? e);
       }
       this.loading = false;
       cx.notify();
     });
+  }
+
+  // The tables of one database (key "conn/db"), or of all, can be different now: the next load
+  // reads them again. The drawings of the old tables have a different key, so none is used again.
+  invalidate(key = null) {
+    if (key) this.gens.set(key, (this.gens.get(key) ?? 0) + 1);
+    else this.epoch++;
   }
 
   focusId(conn, sel) {
@@ -112,7 +130,7 @@ export class Diagram {
   levelCount(focus, depth) {
     if (!this.input || !focus) return 0;
     this.levels ??= new Map();
-    const key = `${this.key}|${focus}|${depth}`;
+    const key = `${this.inputKey}|${focus}|${depth}`;
     if (!this.levels.has(key)) this.levels.set(key, neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus, depth).ids.size);
     return this.levels.get(key);
   }
@@ -133,7 +151,7 @@ export class Diagram {
   computed(focus, cx) {
     const mode = this.effectiveMode(focus);
     const style = this.styleFor(mode);
-    const set = `${this.key}|${mode}|${mode === "around" ? `${focus}|${this.depth}` : ""}|${this.columns}`;
+    const set = `${this.inputKey}|${mode}|${mode === "around" ? `${focus}|${this.depth}` : ""}|${this.columns}`;
     const cacheKey = `${set}|${style}`;
     const run = `${set}|${style}`;
     const job = this.jobs.get(run);
@@ -432,6 +450,15 @@ export class Diagram {
   }
 
   // Back from one table with its neighbours to the whole database. True when there was something to leave.
+  // Full screen: the diagram and its bar fill the whole tab, without the sidebar and the tabs.
+  toggleFull(cx) { this.full = !this.full; this.fitPending = true; cx.notify(); }
+
+  exitFull(cx) {
+    if (!this.full) return false;
+    this.toggleFull(cx);
+    return true;
+  }
+
   exitAround(cx) {
     if (this.cache?.mode !== "around") return false;
     this.mode = "all";
@@ -568,7 +595,8 @@ export class Diagram {
       .child(h_flex().flex_none().gap(4)
         .when(Boolean(res?.moved), (e) => e.child(button("dbx-dg-reset-moves", "Reset positions", `Put the ${res.moved} moved table${res.moved === 1 ? "" : "s"} back where the layout drew ${res.moved === 1 ? "it" : "them"}`, (cx) => this.resetMoves(cx))))
         .child(button("dbx-dg-export", this.exporting ? "Exporting…" : "Export", "Save the whole diagram as SVG and PNG in Pictures/DB Explorer", (cx) => this.exportImage(view, cx)))
-        .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }))
+        .child(button("dbx-dg-reload", "Load again", "Read the tables and foreign keys again, for example after you add a table", (cx) => { this.load(view.conn(view.sel.connId), view.sel.db, view.runner, cx, true); }))
+        .child(button("dbx-dg-full", this.full ? "Exit full screen" : "Full screen", this.full ? "Show the sidebar and the tabs again (Esc)" : "Show only the diagram and its bar, in the whole tab", (cx) => this.toggleFull(cx), this.full))
         .child(button("dbx-dg-help", "?", this.help ? "Close the help" : "What the options and the mouse do", (cx) => { this.help = !this.help; cx.notify(); }, this.help)));
   }
 
@@ -605,6 +633,10 @@ export class Diagram {
           ["− 37% +", "Zoom out or in. Click the percentage to go back to 100%."],
           ["Fit", "Show the whole diagram."],
         ]))
+        .child(section("ON THE RIGHT", [
+          ["Load again", "Read the tables and foreign keys again, for example after you add a table."],
+          ["Full screen", "Show only the diagram and its bar. Esc or Exit full screen goes back."],
+        ]))
         .child(section("MOUSE AND KEYS", [
           ["Click a table", "Select it: its lines light up."],
           ["Right-click or ⋯", "The table's menu: show neighbours, open data or structure, query in SQL, copy the name, minimize, show all columns."],
@@ -612,7 +644,7 @@ export class Diagram {
           ["Drag on empty space", "Select the tables in the box. Shift+click adds or removes one table."],
           ["Space + drag", "Move the whole diagram. The wheel moves it too."],
           ["Ctrl + wheel", "Zoom where the pointer is."],
-          ["Esc", "Clear the selection. Press again to show all tables."],
+          ["Esc", "Clear the selection. Press again to show all tables, then again to leave full screen."],
         ]))
         .child(div().text_size(11).text_color(t.dim).child("The line ends: a dot at the foreign key, a bar at the table it points to.")));
   }
