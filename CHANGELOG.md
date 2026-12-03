@@ -3,7 +3,7 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
-## Unreleased
+## 1.8.0 (2026-12-03)
 
 - **Minimize a table, or show all its columns.** In the diagram, click **−** in a table's title to
   show only its name. Click "… 12 more columns" to show all its columns. The table menu has
