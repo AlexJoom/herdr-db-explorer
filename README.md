@@ -14,6 +14,11 @@ your terminals and agents. You can also run SQL.
 - **Finds your databases.** It lists every MySQL, MariaDB and PostgreSQL container, also stopped
   ones, grouped by project. The project comes from the DDEV and Docker Compose labels. For a
   container without labels, it comes from the folder that a container on the same network mounts.
+- **Starts with your project.** When it opens, it looks at the folder of the Herdr space you are in
+  and the folders of its terminals. If a database container belongs to that project, that project
+  comes first in the sidebar, marked **this project**, and its first running container opens. All
+  other databases follow under **Other databases**. If no container belongs to the project, a
+  message says so.
 - **Needs no passwords and no client programs.** It runs `mysql`, `mariadb` or `psql` inside the
   container with `docker exec`. The password stays in the container: the command names the
   environment variable that holds it (`MYSQL_ROOT_PASSWORD`, `POSTGRES_PASSWORD` and others).

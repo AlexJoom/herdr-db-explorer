@@ -2,7 +2,7 @@
 // The sidebar layout and the table grid follow herdr-postgres by Thies Edeling (MIT).
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, EditorState, Editor, Scrollbar, v_virtual_list } from "gpui-base";
-import { appHome, checking, exec, notify, props, readTextFile, run, settings, theme, writeTextFile } from "herdr";
+import { appHome, checking, exec, home, notify, panes, props, readTextFile, run, settings, spaces, theme, writeTextFile } from "herdr";
 import * as L from "./logic.js";
 import { Diagram } from "./diagram-view.js";
 import { checkForUpdate, installVersion, openLink, skipVersion, stopChecking } from "./update.js";
@@ -208,7 +208,11 @@ export default class DbExplorer extends View {
         }
         this.connsError = this.conns.length ? null : "No MySQL, MariaDB or Postgres containers found.";
         const wanted = props()?.container;
-        const first = this.conns.find((c) => c.id === wanted) ?? (this.conns.filter((c) => c.running).length === 1 ? this.conns.find((c) => c.running) : null);
+        // The first time: show the databases of the project you work in, or say that there is none.
+        if (!this.scope && !wanted) this.scope = this.findScope();
+        const mine = this.scope?.project ? this.conns.filter((c) => c.project === this.scope.project) : [];
+        const first = this.conns.find((c) => c.id === wanted) ?? mine.find((c) => c.running)
+          ?? (this.conns.filter((c) => c.running).length === 1 ? this.conns.find((c) => c.running) : null);
         if (first && !this.open[first.id]) this.toggleConn(first, cx);
         if (first && props()?.signin) this.openSignin(first, cx);
       } catch (e) {
@@ -217,6 +221,24 @@ export default class DbExplorer extends View {
       this.discovering = false;
       cx.notify();
     });
+  }
+
+  // The folders you work in: the shown space's folder and the folders of its terminals.
+  findScope() {
+    let places = [];
+    let label = "";
+    try {
+      const space = spaces().find((s) => s.active);
+      if (space && !space.machine) {
+        const tabs = new Set(space.tabs.map((tb) => tb.id));
+        places = [space.folder, ...panes().filter((p) => tabs.has(p.tab) && p.cwd).map((p) => p.cwd)].filter(Boolean);
+        label = space.name;
+      }
+    } catch { /* no window information: show everything */ }
+    const m = L.matchProject(this.conns, places, home());
+    const short = (p) => (p ?? "").replace(home(), "~");
+    if (m) return { project: m.project, folder: short(m.folder), place: short(m.place) };
+    return { none: true, place: short(places[0] ?? ""), space: label };
   }
 
   refresh(cx) {
@@ -749,9 +771,16 @@ export default class DbExplorer extends View {
     const base = h_flex().id(row.key).w_full().h(ROW_H).flex_none().pr(8).gap(6).items_center().rounded(5).text_size(12);
     const chevron = (open) => div().w(10).flex_none().text_size(10).text_color(t.dim).child(open ? "▾" : "▸");
     const sel = this.sel;
+    if (row.kind === "section") {
+      return base.pl(8).pt(8).border_t(1).border_color(t.border).rounded(0)
+        .child(div().flex_none().text_size(10.5).font_semibold().text_color(t.muted).child(row.text.toUpperCase()));
+    }
     if (row.kind === "project") {
-      return base.pl(8).pt(4).child(div().flex_none().text_size(10).font_semibold().text_color(t.dim).child(row.project.toUpperCase()))
-        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(L.shortFolder(row.folder)));
+      const color = row.pinned ? t.accent : t.dim;
+      return base.pl(8).pt(4).tooltip(row.pinned ? "The project you work in" : "")
+        .child(div().flex_none().text_size(10).font_semibold().text_color(color).child(row.project.toUpperCase()))
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(color).child(L.shortFolder(row.folder)))
+        .when(Boolean(row.pinned), (e) => e.child(div().flex_none().px(5).rounded(3).text_size(9).border_1().border_color(t.accent).text_color(t.accent).child("this project")));
     }
     if (row.kind === "note" || row.kind === "start" || row.kind === "confirm" || row.kind === "signin") {
       const color = row.kind === "start" || row.tone === "accent" ? t.accent : row.kind === "confirm" ? t.ansi1 : row.tone === "error" ? t.ansi1 : t.dim;
@@ -762,6 +791,7 @@ export default class DbExplorer extends View {
     if (row.kind === "conn") {
       const c = row.conn;
       return base.pl(8).cursor_pointer().hover((s) => s.bg(t.hover))
+        .when(Boolean(row.pinned), (e) => e.pl(6).border_l(2).border_color(t.accent).rounded_l(0))
         .when(sel?.connId === c.id && !sel?.db, (e) => e.bg(t.selected))
         .child(chevron(row.expanded))
         .child(div().w(7).h(7).flex_none().rounded(4).bg(c.running ? t.done : t.dim))
@@ -787,7 +817,7 @@ export default class DbExplorer extends View {
   }
 
   sidebar(t, spinning) {
-    const rows = L.treeRows(this.conns, this.open, this.filter, this.showSystem);
+    const rows = L.treeRows(this.conns, this.open, this.filter, this.showSystem, { pinned: this.scope?.project ?? null });
     // A stopped container gets a row that starts it.
     const withStart = [];
     for (const row of rows) {
@@ -828,6 +858,7 @@ export default class DbExplorer extends View {
           .child(spinning ? icon.spin(900) : icon)))
       .when(Boolean(this.target?.remote), (e) => e.child(this.targetBanner(t)))
       .when(Boolean(this.update), (e) => e.child(this.updateBanner(t)))
+      .when(Boolean(this.scope?.none) && !this.scope?.hidden, (e) => e.child(this.scopeBanner(t)))
       .child(h_flex().flex_none().px(8).py(6).border_b(1).border_color(t.border).child(this.inputBox("filter", this.filterInput, t)))
       .when(Boolean(this.connsError), (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.ansi1).child(this.connsError)))
       .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers…")))
@@ -836,6 +867,19 @@ export default class DbExplorer extends View {
           (range) => withStart.slice(range.start, range.end).map((row) => this.treeRow(row, t))).size_full()
           .on_item_click((key, cx) => this.clickTree(key, cx)))
         .child(Scrollbar.vertical("dbx-tree").absolute().inset_0()));
+  }
+
+  // No database container belongs to the project you work in: say so, once, so the full list is no surprise.
+  scopeBanner(t) {
+    const s = this.scope;
+    return h_flex().flex_none().gap(6).px(12).py(8).items_start().bg(t.raised).border_b(1).border_color(t.border).text_size(11)
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().font_semibold().child("No database for this project"))
+        .child(div().text_color(t.muted).child(s.place
+          ? `No database container belongs to ${s.place}. All databases show.`
+          : "This space has no project folder. All databases show.")))
+      .child(div().id("dbx-scope-close").flex_none().px(6).rounded(5).text_color(t.muted).cursor_pointer().hover((x) => x.bg(t.hover))
+        .tooltip("Hide this message").on_click((_e, cx) => { this.scope = { ...s, hidden: true }; cx.notify(); }).child("✕"));
   }
 
   // A newer release is on GitHub: what it is, and a way to install it, read about it, or hush.

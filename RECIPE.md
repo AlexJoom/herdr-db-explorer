@@ -65,6 +65,16 @@ structure or an SQL editor for the picked table or database.
 - Discovery: `docker ps -aq` and `docker inspect`. An image counts as MySQL when it matches
   mysql, mariadb, percona or `ddev-dbserver-mysql|mariadb`; as PostgreSQL for postgres, postgis,
   timescaledb, pgvector or `ddev-dbserver-postgres`.
+- Your project: at the first discovery (not with a `container` prop), the places are the shown
+  space's `folder` and the `cwd` of every pane in its tabs (`spaces()`, `panes()`; a space on another
+  machine gives none). `matchProject` picks a project: a place inside a project's folder (the longest
+  folder wins); else a place that holds exactly one project's folder (never the home folder); else a
+  place whose last folder name is a project's name. A match puts that project first (`treeRows`
+  `pinned`): its project row in the accent color with a "this project" pill, its container rows with a
+  2px accent bar on the left; its first running container opens. Then a row "OTHER DATABASES" (top
+  border, muted) and every other project as before. No box for a match. No match: a box "No database
+  for this project", "No database container belongs to <place>. All databases show." (or "This space
+  has no project folder.") with ✕ to hide it. Load again keeps the choice.
 - Sign-in: DDEV uses root/root (MySQL) or db/db (PostgreSQL). Otherwise the root password variable,
   then the app user variables, then no password. The command only names the variable.
 - Every query is `docker exec <container> sh -c <script> sh <user> <database> <sql> <literal>`.

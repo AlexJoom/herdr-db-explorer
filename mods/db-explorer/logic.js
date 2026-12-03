@@ -601,19 +601,30 @@ export function filterTables(engine, tables, query) {
 }
 
 // The sidebar as flat rows of one height: projects, connections, databases, tables.
-export function treeRows(connections, open, filter, showSystem) {
+// `pinned`: the project you work in. Its containers come first and are marked; the rest follow under
+// an "Other databases" heading.
+export function treeRows(connections, open, filter, showSystem, { pinned = null } = {}) {
   const rows = [];
   const filtering = String(filter ?? "").trim() !== "";
   let lastProject = null;
-  for (const conn of connections) {
+  const mine = pinned ? connections.filter((c) => c.project === pinned) : [];
+  const rest = mine.length ? connections.filter((c) => c.project !== pinned) : connections;
+  const ordered = [...mine, ...(mine.length && rest.length ? [null] : []), ...rest];
+  for (const conn of ordered) {
+    if (!conn) {
+      rows.push({ kind: "section", key: "sec/other", text: "Other databases" });
+      lastProject = null;
+      continue;
+    }
+    const isMine = Boolean(mine.length) && conn.project === pinned;
     const project = conn.project || "Other containers";
     if (project !== lastProject) {
-      rows.push({ kind: "project", key: `p/${project}`, project, folder: conn.folder });
+      rows.push({ kind: "project", key: `p/${project}`, project, folder: conn.folder, pinned: isMine });
       lastProject = project;
     }
     const cs = open[conn.id];
     const expanded = Boolean(cs?.expanded);
-    rows.push({ kind: "conn", key: `c/${conn.id}`, conn, expanded });
+    rows.push({ kind: "conn", key: `c/${conn.id}`, conn, expanded, pinned: isMine });
     if (!expanded) continue;
     if (cs.loading && !cs.databases) rows.push({ kind: "note", key: `cn/${conn.id}`, depth: 1, text: "Loading databases…" });
     if (cs.error) rows.push({ kind: "note", key: `ce/${conn.id}`, depth: 1, text: cs.error, tone: "error" });
@@ -682,3 +693,37 @@ export function diagramInput(engine, columnsText, fksText) {
 export const shortType = (type) => String(type ?? "")
   .replace(/^character varying/, "varchar").replace(/^timestamp(\(\d\))? without time zone/, "timestamp")
   .replace(/^timestamp(\(\d\))? with time zone/, "timestamptz").replace(/ unsigned$/, " uns.").replace(/^double precision/, "double");
+
+// ---------------------------------------------------------------- the project you work in
+
+// The project whose databases match the folders you work in (the shown space's folder and the folders
+// of its terminals). Most specific first: a folder inside a project's folder; then one project's folder
+// inside a folder (not the home folder, not /); then a folder named like a project. Null: no match.
+export function matchProject(connections, places, home) {
+  const norm = (p) => String(p ?? "").replace(/^~(?=\/|$)/, home ?? "~").replace(/\/+$/, "");
+  const where = [...new Set(places.map(norm).filter((p) => p && p !== norm(home) && p !== ""))];
+  const projects = new Map();
+  for (const c of connections) {
+    if (!c.project) continue;
+    const p = projects.get(c.project) ?? { project: c.project, folder: norm(c.folder), ids: [] };
+    if (!p.folder && c.folder) p.folder = norm(c.folder);
+    p.ids.push(c.id);
+    projects.set(c.project, p);
+  }
+  const list = [...projects.values()];
+  const inside = (child, parent) => Boolean(parent) && (child === parent || child.startsWith(`${parent}/`));
+  for (const place of where) {
+    const hits = list.filter((p) => inside(place, p.folder)).sort((a, b) => b.folder.length - a.folder.length);
+    if (hits.length) return { ...hits[0], place, how: "inside" };
+  }
+  for (const place of where) {
+    const hits = list.filter((p) => inside(p.folder, place));
+    if (hits.length === 1) return { ...hits[0], place, how: "contains" };
+  }
+  for (const place of where) {
+    const base = place.split("/").at(-1).toLowerCase();
+    const hits = list.filter((p) => p.project.toLowerCase() === base);
+    if (hits.length === 1) return { ...hits[0], place, how: "name" };
+  }
+  return null;
+}

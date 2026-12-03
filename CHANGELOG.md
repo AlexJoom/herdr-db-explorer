@@ -3,6 +3,13 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## Unreleased
+
+- **Starts with your project.** DB Explorer looks at the folder of the Herdr space you are in and the
+  folders of its terminals. If a database belongs to that project, the project comes first in the
+  sidebar, marked **this project**, and its database container opens. All other databases follow
+  under **Other databases**. If there is no match, a message says so.
+
 ## 1.6.0 (2026-11-28)
 
 - **A menu for each table in the diagram.** Right-click a table, or click its **⋯**, to show its

@@ -250,3 +250,42 @@ test("manual sign-in: password through DBX_PW, host and port checked", async () 
   assert.equal(isAuthError('password authentication failed for user "app"'), true);
   assert.equal(isAuthError("Table 'x' doesn't exist"), false);
 });
+
+test("matchProject finds the project of the folders you work in", async () => {
+  const { matchProject } = await import("./logic.js");
+  const conns = [
+    { id: "ddev-shop-db", project: "shop", folder: "/home/u/Projects/shop" },
+    { id: "blog-db-1", project: "blog", folder: "/home/u/Projects/sites/blog" },
+    { id: "blog-cache", project: "blog", folder: "/home/u/Projects/sites/blog" },
+    { id: "wiki-db", project: "wiki", folder: "/home/u/Projects/sites/wiki" },
+    { id: "loose", project: "", folder: "" },
+  ];
+  const home = "/home/u";
+  const m = matchProject(conns, ["/home/u/Projects/sites/blog/src/app"], home);
+  assert.equal(m.project, "blog");
+  assert.deepEqual(m.ids, ["blog-db-1", "blog-cache"]);
+  assert.equal(matchProject(conns, ["~/Projects/shop"], home).project, "shop");
+  // A parent folder matches only when one project is inside it.
+  assert.equal(matchProject(conns, ["/home/u/Projects/sites"], home), null);
+  assert.equal(matchProject(conns, ["/home/u/Projects/sites/blog/.."].map((p) => p.replace("/blog/..", "")), home), null);
+  // The home folder matches nothing.
+  assert.equal(matchProject(conns, [home, ""], home), null);
+  // A folder with the project's name, elsewhere.
+  assert.equal(matchProject(conns, ["/srv/Shop"], home).project, "shop");
+  assert.equal(matchProject(conns, ["/tmp/other"], home), null);
+});
+
+test("treeRows puts the pinned project first and the rest under Other databases", async () => {
+  const { treeRows } = await import("./logic.js");
+  const conn = (id, project) => ({ id, project, folder: `/p/${project}`, engine: "mysql", running: true });
+  const conns = [conn("a-db", "alpha"), conn("b-db", "beta"), conn("c-db", "gamma")];
+  const rows = treeRows(conns, {}, "", false, { pinned: "beta" });
+  assert.deepEqual(rows.map((r) => r.kind === "section" ? "—" : r.kind === "project" ? r.project : r.conn.id),
+    ["beta", "b-db", "—", "alpha", "a-db", "gamma", "c-db"]);
+  assert.equal(rows[0].pinned, true);
+  assert.equal(rows[1].pinned, true);
+  assert.equal(rows[4].pinned, false);
+  // No pinned project, or one with no containers: no heading.
+  assert.ok(!treeRows(conns, {}, "", false).some((r) => r.kind === "section"));
+  assert.ok(!treeRows(conns, {}, "", false, { pinned: "zeta" }).some((r) => r.kind === "section"));
+});
