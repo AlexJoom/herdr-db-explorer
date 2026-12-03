@@ -19,15 +19,24 @@ const TRACK_GAP = 8;
 const NODE_GAP = 28;
 const SWEEPS = 8;
 
-const boxRows = (t) => Math.min(t.columns.length, BOX.maxRows) + (t.columns.length > BOX.maxRows ? 1 : 0);
+// How much of a table a box shows (`t.show`): "min" only the title, "all" every column, else the
+// first BOX.maxRows columns and a row "… 12 more columns".
+export function shownColumns(t) {
+  if (t.show === "min") return [];
+  return t.show === "all" ? t.columns : t.columns.slice(0, BOX.maxRows);
+}
+
+// The rows of a box: its columns, and one more ("… 12 more" or "Show fewer") for a long table.
+const boxRows = (t) => (t.show === "min" ? 0 : shownColumns(t).length + (t.columns.length > BOX.maxRows ? 1 : 0));
 
 export function boxSize(t) {
   if (t.size) return { w: t.size.w, h: t.size.h }; // a cluster drawn as one box
+  // The width comes from the first columns only, whatever the box shows, so a box keeps its width.
   let chars = t.label.length + 4;
   for (const c of t.columns.slice(0, BOX.maxRows)) chars = Math.max(chars, c.name.length + (c.type ?? "").length + 6);
   return {
     w: Math.min(BOX.maxW, Math.max(BOX.minW, chars * BOX.charW + BOX.padX * 2)),
-    h: BOX.header + boxRows(t) * BOX.row + 6,
+    h: t.show === "min" ? BOX.header : BOX.header + boxRows(t) * BOX.row + 6,
   };
 }
 
@@ -35,7 +44,7 @@ export function boxSize(t) {
 export function rowY(t, column) {
   if (t.ports && column in t.ports) return t.ports[column];
   const i = t.columns.findIndex((c) => c.name === column);
-  if (i < 0 || i >= BOX.maxRows) return BOX.header / 2;
+  if (i < 0 || i >= shownColumns(t).length) return BOX.header / 2;
   return BOX.header + i * BOX.row + BOX.row / 2;
 }
 

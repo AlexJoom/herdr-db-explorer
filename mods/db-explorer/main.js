@@ -369,6 +369,7 @@ export default class DbExplorer extends View {
             if (p.diagram) this.diagram.mode = p.diagram;
             if (p.layout) this.diagram.style = p.layout;
             if (p.depth) this.diagram.depth = Number(p.depth);
+            if (["min", "some", "all"].includes(p.columns)) this.diagram.columns = p.columns;
             if (p.help) this.diagram.help = true;
             if (p.tab) this.showTab(p.tab, cx);
             if (p.sql) { this.editor.set_value(p.sql); this.tab = "sql"; this.runQuery(cx); }

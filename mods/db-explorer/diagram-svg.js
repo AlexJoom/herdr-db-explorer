@@ -1,5 +1,5 @@
 // A diagram as one SVG document, for export. No app imports, so `node --test` can run it.
-import { BOX, segments } from "./diagram.js";
+import { BOX, segments, shownColumns } from "./diagram.js";
 
 const MARGIN = 40;
 // Average glyph widths of the fonts in use, to keep text inside its box.
@@ -62,11 +62,11 @@ export function toSvg(res, { colors = LIGHT, focus = null, title = "", font = "I
     const x = Number(X(b.x));
     const y = Number(Y(b.y));
     out.push(`<g>`);
-    out.push(`<rect x="${x}" y="${y}" width="${b.w}" height="${b.h}" rx="6" fill="${c.box}" stroke="${isFocus ? c.hot : c.border}" stroke-width="${isFocus ? 2 : 1}"/>`);
-    out.push(`<path d="M${x} ${y + BOX.header} V${y + 6} a6 6 0 0 1 6 -6 H${x + b.w - 6} a6 6 0 0 1 6 6 V${y + BOX.header} Z" fill="${isFocus ? c.focusHeader : c.header}"/>`);
-    out.push(`<line x1="${x}" y1="${y + BOX.header}" x2="${x + b.w}" y2="${y + BOX.header}" stroke="${c.border}"/>`);
+    out.push(`<rect x="${x}" y="${y}" width="${b.w}" height="${b.h}" rx="6" fill="${t.show === "min" ? (isFocus ? c.focusHeader : c.header) : c.box}" stroke="${isFocus ? c.hot : c.border}" stroke-width="${isFocus ? 2 : 1}"/>`);
+    if (t.show !== "min") out.push(`<path d="M${x} ${y + BOX.header} V${y + 6} a6 6 0 0 1 6 -6 H${x + b.w - 6} a6 6 0 0 1 6 6 V${y + BOX.header} Z" fill="${isFocus ? c.focusHeader : c.header}"/>`);
+    if (t.show !== "min") out.push(`<line x1="${x}" y1="${y + BOX.header}" x2="${x + b.w}" y2="${y + BOX.header}" stroke="${c.border}"/>`);
     out.push(`<text x="${x + BOX.padX}" y="${y + BOX.header / 2 + 4.5}" font-family="${esc(font)}" font-size="12.5" font-weight="600" fill="${c.text}">${esc(boxTitle(t, b.w - BOX.padX * 2))}</text>`);
-    const shown = t.columns.slice(0, BOX.maxRows);
+    const shown = shownColumns(t);
     shown.forEach((col, i) => {
       const ry = y + BOX.header + i * BOX.row + BOX.row / 2 + 3.5;
       const mark = col.key === "PRI" ? ["PK", c.pk] : col.fk ? ["FK", c.fk] : null;
@@ -76,7 +76,7 @@ export function toSvg(res, { colors = LIGHT, focus = null, title = "", font = "I
       out.push(`<text x="${x + BOX.padX + 22}" y="${ry}" font-family="${esc(mono)}" font-size="10.5" ${col.key === "PRI" ? 'font-weight="700" ' : ""}fill="${c.text}">${esc(fit(col.name, nameRoom, NAME_CHAR))}</text>`);
       out.push(`<text x="${x + b.w - BOX.padX}" y="${ry}" text-anchor="end" font-family="${esc(mono)}" font-size="10" fill="${c.dim}">${esc(type)}</text>`);
     });
-    const more = t.columns.length - shown.length;
+    const more = t.show === "min" ? 0 : t.columns.length - shown.length;
     if (more > 0) out.push(`<text x="${x + BOX.padX}" y="${y + BOX.header + shown.length * BOX.row + BOX.row / 2 + 3.5}" font-family="${esc(font)}" font-size="10" fill="${c.dim}">… ${more} more columns</text>`);
     out.push(`</g>`);
   }

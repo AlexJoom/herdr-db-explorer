@@ -3,11 +3,11 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { appHome, checking, exec, home, notify, props, readTextFile, settings, writeTextFile } from "herdr";
 import * as L from "./logic.js";
-import { BOX, layout, neighbourhood, segments } from "./diagram.js";
+import { BOX, layout, neighbourhood, segments, shownColumns } from "./diagram.js";
 import { countCrossings, createUntangler } from "./untangle.js";
 import { createClusterer } from "./cluster.js";
 import { toSvg } from "./diagram-svg.js";
-import { applyMoves, boxesInRect } from "./moves.js";
+import { applyMoves, applyShows, boxesInRect } from "./moves.js";
 
 const ALL_LIMIT = 120;
 const MARGIN = 40;
@@ -69,6 +69,8 @@ export class Diagram {
     this.menu = null; // the open table menu: { id, x, y } in canvas px
     this.reveal = null; // a table to move to the middle of the canvas at the next drawing
     this.space = false; // Space is held: a drag moves the drawing, as in Figma
+    this.columns = "some"; // what every box shows: min (titles) | some (the first 14 columns) | all
+    this.shows = new Map(); // drawing key → { tableId: "min" | "some" | "all" }, one table changed by hand
   }
 
   // Loads the columns and foreign keys of a database once; `run` executes SQL there.
@@ -126,7 +128,7 @@ export class Diagram {
   computed(focus, cx) {
     const mode = this.effectiveMode(focus);
     const style = this.styleFor(mode);
-    const set = `${this.key}|${mode}|${mode === "around" ? `${focus}|${this.depth}` : ""}`;
+    const set = `${this.key}|${mode}|${mode === "around" ? `${focus}|${this.depth}` : ""}|${this.columns}`;
     const cacheKey = `${set}|${style}`;
     const run = `${set}|${style}`;
     const job = this.jobs.get(run);
@@ -137,7 +139,9 @@ export class Diagram {
       return this.cache;
     }
     const { ids, links } = mode === "around" ? neighbourhood(this.input.tables.map((t) => t.id), this.input.links, focus, this.depth) : { ids: null, links: this.input.links };
-    const tables = ids ? this.input.tables.filter((t) => ids.has(t.id)) : this.input.tables;
+    const some = ids ? this.input.tables.filter((t) => ids.has(t.id)) : this.input.tables;
+    // The COLUMNS choice changes every box, so the layout makes room for it.
+    const tables = this.columns === "some" ? some : some.map((t) => ({ ...t, show: this.columns }));
     const tooMany = mode === "all" && tables.length > ALL_LIMIT && !this.forceAll;
     let result = null;
     let progress = null;
@@ -145,7 +149,7 @@ export class Diagram {
     if (!tooMany) {
       const layered = this.layeredFor(set, tables, links);
       result = layered;
-      hash = `${style}-${schemaHash(tables, links)}`;
+      hash = `${style}${this.columns === "some" ? "" : `-${this.columns}`}-${schemaHash(tables, links)}`;
       if (style !== "layered") {
         if (finished) result = finished.result;
         else { this.untangle(run, hash, tables, links, cx); progress = this.jobs.get(run)?.progress ?? -1; }
@@ -174,10 +178,27 @@ export class Diagram {
       });
     }
     const m = this.moves.get(hash);
-    if (this.moved?.base === base && this.moved.m === m) return this.moved.out;
-    const out = applyMoves(base, m);
-    this.moved = { base, m, out };
+    const s = this.shows.get(hash);
+    if (this.moved?.base === base && this.moved.m === m && this.moved.s === s) return this.moved.out;
+    const out = applyMoves(applyShows(base, s), m);
+    this.moved = { base, m, s, out };
     return out;
+  }
+
+  // Show tables as a title only ("min"), with the first columns ("some") or with all columns ("all"),
+  // in place: the other tables stay where they are. Only for the drawing on screen.
+  setShow(ids, show, cx) {
+    const hash = this.cache?.hash;
+    if (!hash) return;
+    const next = { ...(this.shows.get(hash) ?? {}) };
+    for (const id of ids) { if (show === this.columns) delete next[id]; else next[id] = show; }
+    this.shows.set(hash, next);
+    cx.notify();
+  }
+
+  // What a box shows now.
+  showOf(id) {
+    return this.cache?.result?.tables.get(id)?.show ?? "some";
   }
 
   saveMoves(hash) {
@@ -206,7 +227,7 @@ export class Diagram {
   // The table menu, at a point of the canvas (kept inside it).
   openMenu(id, x, y, cx) {
     const a = this.lastArea ?? { w: 800, h: 600 };
-    this.menu = { id, x: Math.max(4, Math.min(x, a.w - MENU_W - 4)), y: Math.max(4, Math.min(y, a.h - 330)) };
+    this.menu = { id, x: Math.max(4, Math.min(x, a.w - MENU_W - 4)), y: Math.max(4, Math.min(y, a.h - 400)) };
     if (!this.selected().has(id)) this.select([id], cx);
     cx.notify();
   }
@@ -239,6 +260,12 @@ export class Diagram {
     const focus = this.focusId(conn, view.sel);
     const around = this.cache?.mode === "around" && focus === m.id;
     const moved = Boolean(this.cache?.hash && this.moves.get(this.cache.hash)?.[m.id]);
+    // The size actions work on every selected table (the menu's table is always one of them).
+    const sel = this.selected();
+    const ids = sel.has(m.id) ? [...sel] : [m.id];
+    const many = ids.length > 1 ? ` (${ids.length} tables)` : "";
+    const show = this.showOf(m.id);
+    const long = tb.columns.length > BOX.maxRows;
     const open = (tab) => (cx) => { this.pinMode(); view.openFromDiagram(tb, cx); if (tab !== "diagram") view.showTab(tab, cx); };
     return v_flex().id("dbx-dg-menu").absolute().left(m.x).top(m.y).w(MENU_W).p(4).rounded(8).border_1().border_color(t.border).bg(t.popover)
       .on_mouse_down_out((_e, cx) => this.closeMenu(cx))
@@ -255,6 +282,13 @@ export class Diagram {
       .child(item("structure", "Open structure", "columns", open("structure")))
       .child(item("sql", "Query in SQL", "SELECT", (cx) => { this.pinMode(); view.openFromDiagram(tb, cx); view.queryTable(cx); }))
       .child(item("copy", "Copy name", "", (cx) => view.copy(tb.schema && conn.engine !== "mysql" ? `${tb.schema}.${tb.name}` : tb.name, cx)))
+      .child(line())
+      .child(show === "min"
+        ? item("restore", `Show columns${many}`, "", (cx) => this.setShow(ids, this.columns === "min" ? "some" : this.columns, cx))
+        : item("min", `Minimize${many}`, "title only", (cx) => this.setShow(ids, "min", cx)))
+      .child(show === "all" && long
+        ? item("fewer", `Show fewer columns${many}`, `first ${BOX.maxRows}`, (cx) => this.setShow(ids, "some", cx))
+        : item("all", `Show all columns${many}`, `${tb.columns.length} columns`, (cx) => this.setShow(ids, "all", cx), show !== "all" && (long || show === "min")))
       .child(line())
       .child(item("reset", "Reset position", "", (cx) => {
         const all = { ...(this.moves.get(this.cache.hash) ?? {}) };
@@ -475,6 +509,8 @@ export class Diagram {
       ? `${info.style === "clustered" ? "Clustering" : "Untangling"}…${info.progress < 0 ? "" : ` ${Math.round(info.progress * 100)}%`}`
       : res ? `${res.crossings ?? countCrossings(res.routes)} crossings${this.selected().size ? ` · ${this.selected().size} selected` : ""}` : "";
     const setStyle = (style) => (cx) => { this.style = style; this.cache = null; cx.notify(); };
+    // A COLUMNS choice also puts back the tables changed one by one.
+    const setColumns = (c) => (cx) => { this.columns = c; this.cache = null; this.shows = new Map(); cx.notify(); };
     const setMode = (m, depth) => (cx) => { this.mode = m; if (depth) this.depth = depth; this.style = this.style === "layered" ? "layered" : "auto"; this.cache = null; cx.notify(); };
     return h_flex().h(TOOLBAR_H).flex_none().px(10).pb(6).gap(14).items_end().border_b(1).border_color(t.border)
       .child(group("LAYOUT", segment([
@@ -491,6 +527,11 @@ export class Diagram {
         const what = d === 1 ? "the tables linked to it" : d === 2 ? "also the tables linked to those" : "three steps out";
         return { id: `dbx-dg-level-${d}`, label: String(d), tooltip: `${d} level${d === 1 ? "" : "s"}: ${what} (${count} tables)`, onClick: setMode("around", d), active: mode === "around" && this.depth === d };
       })))))
+      .child(group("COLUMNS", segment([
+        { id: "dbx-dg-cols-min", label: "Titles", tooltip: "Show only the table names. The tables are placed again, closer together", onClick: setColumns("min"), active: this.columns === "min" },
+        { id: "dbx-dg-cols-some", label: `First ${BOX.maxRows}`, tooltip: `Show the first ${BOX.maxRows} columns of each table`, onClick: setColumns("some"), active: this.columns === "some" },
+        { id: "dbx-dg-cols-all", label: "All", tooltip: "Show every column of each table. The tables are placed again, to make room", onClick: setColumns("all"), active: this.columns === "all" },
+      ])))
       .child(group("ZOOM", h_flex().gap(4)
         .child(button("dbx-dg-out", "−", "Zoom out (Ctrl+wheel or pinch)", (cx) => this.step(-1, cx)))
         .child(button("dbx-dg-reset", `${Math.round(this.zoom * 100)}%`, "The zoom now. Click to go back to 100%", (cx) => this.setZoom(1, cx)))
@@ -529,13 +570,19 @@ export class Diagram {
           ["Around <table>", "The table you picked, and its neighbours."],
           ["Levels 1 · 2 · 3", "1: the tables linked to it. 2: also the tables linked to those. 3: one more step."],
         ]))
+        .child(section("COLUMNS: WHAT EACH TABLE SHOWS", [
+          ["Titles", "Only the table names. The diagram gets smaller."],
+          [`First ${BOX.maxRows}`, `The first ${BOX.maxRows} columns, then "… 6 more columns".`],
+          ["All", "Every column. The tables are placed again to make room."],
+          ["One table", "Use − in its title to minimize it. Click \"… more columns\" to show all its columns. The menu has both."],
+        ]))
         .child(section("ZOOM", [
           ["− 37% +", "Zoom out or in. Click the percentage to go back to 100%."],
           ["Fit", "Show the whole diagram."],
         ]))
         .child(section("MOUSE AND KEYS", [
           ["Click a table", "Select it: its lines light up."],
-          ["Right-click or ⋯", "The table's menu: show neighbours, open data or structure, query in SQL, copy the name."],
+          ["Right-click or ⋯", "The table's menu: show neighbours, open data or structure, query in SQL, copy the name, minimize, show all columns."],
           ["Drag a table", "Move it. Reset positions puts the tables back."],
           ["Drag on empty space", "Select the tables in the box. Shift+click adds or removes one table."],
           ["Space + drag", "Move the whole diagram. The wheel moves it too."],
@@ -644,13 +691,32 @@ export class Diagram {
     const editable = Boolean(this.cache?.hash);
     const moving = this.boxDrag?.moved ? this.boxDrag.id : null;
     const selected = this.selected();
-    const boxes = res.boxes.map((b) => {
+    // A box that shows more than the layout planned for may cover others: draw it last, on top.
+    const planned = res.shown ? new Map((this.cache?.base?.boxes ?? []).map((b) => [b.id, b.h])) : null;
+    const taller = (b) => (b.h > (planned.get(b.id) ?? Infinity) ? 1 : 0);
+    const order = res.shown ? [...res.boxes].sort((p, q) => taller(p) - taller(q)) : res.boxes;
+    const boxes = order.map((b) => {
       const tb = res.tables.get(b.id);
       const isFocus = b.id === focus;
       const isHover = b.id === this.hover;
       const isSelected = selected.has(b.id);
-      const shown = tb.columns.slice(0, BOX.maxRows);
-      const more = tb.columns.length - shown.length;
+      const shown = shownColumns(tb);
+      const show = tb.show ?? "some";
+      const more = show === "min" ? 0 : tb.columns.length - shown.length;
+      const fewer = show === "all" && tb.columns.length > BOX.maxRows;
+      const ids = () => (selected.has(b.id) ? [...selected] : [b.id]);
+      // A small button in the title: − makes the box a title only, + shows its columns again.
+      const sizeButton = (id, label, tooltip, onClick) => div().id(`dbx-box-${id}-${b.id}`).flex_none().px(Math.max(3, 5 * z)).h(Math.min(BOX.header * z, Math.max(12, 18 * z)))
+        .flex().items_center().rounded(4).text_size(Math.max(11, 13 * z)).text_color(t.muted)
+        .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tooltip)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+        .child(label);
+      const textRow = (id, text, tooltip, onClick) => div().id(`dbx-box-${id}-${b.id}`).h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim)
+        .cursor_pointer().hover((s) => s.text_color(t.accent)).tooltip(tooltip)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); onClick(cx); })
+        .child(text);
       return v_flex().id(`dbx-box-${b.id}`).absolute().left(X(b.x)).top(X(b.y)).w(b.w * z).h(b.h * z)
         .rounded(6 * z).border(isFocus || isSelected ? 2 : 1).border_color(isFocus || isHover || isSelected ? t.accent : t.border).bg(isSelected ? t.selected : t.surface).overflow_hidden()
         .when(!this.space && !moving, (e) => e.cursor_pointer())
@@ -678,11 +744,14 @@ export class Diagram {
           this.select([b.id], cx);
         })
         .on_mouse_down("right", () => { this.menuFor = b.id; })
-        .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).border_b(1).border_color(t.border)
+        .child(h_flex().h(BOX.header * z).flex_none().px(BOX.padX * z).items_center().bg(isFocus ? t.selected : t.raised).when(show !== "min", (e) => e.border_b(1).border_color(t.border))
           .child(div().min_w(0).truncate().font_semibold().text_size(12 * z).child(tb.partitions ? tb.label.replace(/ · \d+ partitions?$/, "") : tb.label))
           .when(Boolean(tb.partitions), (e) => e.child(div().flex_none().pl(4 * z).text_size(10.5 * z).text_color(t.dim).child(`· ${tb.partitions} partition${tb.partitions === 1 ? "" : "s"}`)))
           // ⋯ opens the table's menu, under the button; shown on the hovered table and the one with the menu.
           .when(rows && (isHover || this.menu?.id === b.id), (e) => e.child(div().flex_1())
+            .when(editable, (e) => e.child(show === "min"
+              ? sizeButton("grow", "+", "Show the columns", (cx) => this.setShow(ids(), this.columns === "min" ? "some" : this.columns, cx))
+              : sizeButton("shrink", "−", "Minimize: show only the title", (cx) => this.setShow(ids(), "min", cx))))
             .child(div().id(`dbx-box-more-${b.id}`).flex_none().px(Math.max(3, 5 * z)).h(Math.min(BOX.header * z, Math.max(12, 18 * z))).flex().items_center().rounded(4).text_size(Math.max(11, 13 * z)).text_color(t.muted)
               .cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Options for this table (or right-click)")
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -695,7 +764,10 @@ export class Diagram {
           .child(div().w(18 * z).flex_none().text_size(8.5 * z).text_color(c.key === "PRI" ? t.ansi3 : c.fk ? t.ansi5 : t.dim).child(c.key === "PRI" ? "PK" : c.fk ? "FK" : ""))
           .child(div().flex_1().min_w(0).truncate().text_color(c.key === "PRI" ? t.foreground : t.foreground).when(c.key === "PRI", (e) => e.font_semibold()).child(c.name))
           .child(div().flex_none().text_color(t.dim).child(c.type.length > 16 ? `${c.type.slice(0, 15)}…` : c.type))))
-        .when(rows && more > 0, (e) => e.child(div().h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim).child(`… ${more} more columns`)));
+        .when(rows && more > 0, (e) => e.child(editable
+          ? textRow("all", `… ${more} more columns`, "Click to show all columns", (cx) => this.setShow(ids(), "all", cx))
+          : div().h(BOX.row * z).flex_none().px(BOX.padX * z).flex().items_center().text_size(10 * z).text_color(t.dim).child(`… ${more} more columns`)))
+        .when(rows && fewer && editable, (e) => e.child(textRow("fewer", "Show fewer columns", `Show the first ${BOX.maxRows} columns`, (cx) => this.setShow(ids(), "some", cx))));
     });
     const a = this.area(view);
     this.lastArea = a;

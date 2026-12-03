@@ -45,3 +45,32 @@ test("boxesInRect finds the tables a selection box touches, from any corner", ()
   assert.deepEqual(boxesInRect(boxes, { x1: 250, y1: 60, x2: 50, y2: 10 }), ["a", "b"]);
   assert.deepEqual(boxesInRect(boxes, { x1: 110, y1: 60, x2: 190, y2: 190 }), []);
 });
+
+test("applyShows makes a box only a title, or shows all its columns, in place", async () => {
+  const { applyShows } = await import("./moves.js");
+  const { BOX, boxSize, rowY, shownColumns } = await import("./diagram.js");
+  const cols = Array.from({ length: 20 }, (_, i) => (i === 17 ? "user_id" : `c${i}`));
+  const big = { id: "orders", name: "orders", label: "orders", columns: cols.map((name) => ({ name, type: "int" })) };
+  const res = layout([tables[0], big], links);
+  const before = res.boxes.find((b) => b.id === "orders");
+  // By default: 14 columns and "… 6 more"; user_id is hidden, so its line ends at the title.
+  assert.equal(shownColumns(big).length, BOX.maxRows);
+  assert.equal(rowY(big, "user_id"), BOX.header / 2);
+
+  const all = applyShows(res, { orders: "all" });
+  const b = all.boxes.find((x) => x.id === "orders");
+  assert.deepEqual([b.x, b.y, b.w], [before.x, before.y, before.w]);
+  assert.equal(b.h, boxSize({ ...big, show: "all" }).h);
+  assert.ok(b.h > before.h);
+  assert.equal(all.routes[0].points.at(-1)[1], b.y + BOX.header + 17 * BOX.row + BOX.row / 2);
+  assert.equal(all.tables.get("orders").show, "all");
+  assert.equal(res.tables.get("orders").show, undefined, "the drawing it came from stays as it was");
+
+  const min = applyShows(res, { users: "min" });
+  const u = min.boxes.find((x) => x.id === "users");
+  assert.equal(u.h, BOX.header);
+  assert.equal(min.routes[0].points[0][1], u.y + BOX.header / 2);
+
+  assert.equal(applyShows(res, {}), res);
+  assert.equal(applyShows(res, { orders: "some", gone: "min" }), res, "no change: the same drawing");
+});

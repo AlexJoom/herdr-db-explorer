@@ -42,7 +42,9 @@ structure or an SQL editor for the picked table or database.
   the middle. Each table is a box on `surface` with a 28px header on
   `raised` (the focused table: `selected` header and a 2px accent border), then up to 14 rows of 20px:
   a PK (yellow, ansi3) or FK (magenta, ansi5) marker, the name (semibold for keys) and the short type
-  on the right; "… 12 more columns" below. Lines are 1.25px in `input` color; lines of the focused
+  on the right; "… 12 more columns" below (dim, accent on hover, a click shows all columns). A box that
+  shows all columns of a long table ends with "Show fewer columns". A minimized box is only its header
+  (no bottom border). Lines are 1.25px in `input` color; lines of the focused
   or hovered table are 2px accent and drawn on top. A 6px dot marks the foreign key end, a 2×10px bar
   the referenced end.
 
@@ -52,7 +54,7 @@ structure or an SQL editor for the picked table or database.
   **Layered** (by default Clustered for all tables, Untangled around one; picking All or Around goes
   back to that default); SHOW **All tables** / **Around "<table>"** (the name in quotes); NEIGHBOUR LEVELS 1 / 2 / 3 (only
   in Around; tooltips say what each level adds and how many tables it holds); ZOOM − /
-  37% / + / **Fit**; then "57 tables · 61 links · 14 crossings" (it shortens when the pane is narrow;
+  37% / + / **Fit**; before ZOOM, COLUMNS **Titles** / **First 14** / **All**; then "57 tables · 61 links · 14 crossings" (it shortens when the pane is narrow;
   the tooltip shows it all and says what a crossing is) (or "Untangling… 40%"); **Reset positions**
   (when tables are moved), **Export**, **Load again** and **?**. **?** opens a help card over the top
   right of the canvas (470px, `popover`, as tall as the canvas allows, scrolls): what each option and
@@ -158,11 +160,26 @@ structure or an SQL editor for the picked table or database.
   counted again. The other lines stay as the layout drew them. Boxes move only on a finished drawing,
   not while the search runs. **Reset positions** (toolbar, when tables are moved) clears the file. The
   bar at the referenced end sits on the side the line leaves. A moved table does not make Fit run.
+- Columns shown (`t.show`, `shownColumns` in `diagram.js`): `min` shows no rows (box height = header),
+  `some` the first 14 and a "… N more columns" row, `all` every column and, for more than 14, a "Show
+  fewer columns" row. The width always comes from the first 14 columns, so it never changes. `rowY` of a
+  column that is not shown is the middle of the header. The COLUMNS choice (`diagram.columns`, prop
+  `columns`) sets `show` on every table before the layout, so the layouts make room; it is part of the
+  layout key, the drawing's file name (`<style>-<columns>-<hash>`, nothing for `some`) and so of the
+  moves. Choosing COLUMNS clears the changes of single tables. One table: `diagram.shows` (per drawing
+  key, in memory only) holds { tableId: show }; `applyShows` changes those boxes' heights in place,
+  keeps x, y and width, and draws their lines again as `applyMoves` does (self loops on the right).
+  It runs before `applyMoves`. A box taller than the layout planned is drawn after the others, on top.
+  On the hovered box (from 30% zoom, on a finished drawing), **−** before **⋯** minimizes it, and **+**
+  on a minimized box shows its columns again. These and the menu work on every selected table when the
+  box is selected.
 - Table menu: right-click a box, or click the **⋯** at the right of its header (shown on the hovered
   box, from 30% zoom), to open a 230px menu (`popover`, 8px radius) at the pointer or under the ⋯, kept
   inside the canvas: the table name (dim), **Show neighbours** (Around this table; "Neighbours shown"
   and dim when it already is), then **Open data** / **Open structure** / **Query in SQL** / **Copy
-  name**, then **Reset position** (dim unless the table was moved). A press outside, Esc or an action closes it. Esc order: menu, help card,
+  name**, then **Minimize** ("title only"; **Show columns** on a minimized box) and **Show all columns**
+  (with the number of columns; **Show fewer columns** when all show; dim when nothing more shows), each
+  with "(3 tables)" when several are selected, then **Reset position** (dim unless the table was moved). A press outside, Esc or an action closes it. Esc order: menu, help card,
   selection, Around. Before an action picks a table, `pinMode()` turns `auto` into the mode on screen, so
   picking a table (here or in the sidebar) never switches the view to Around by itself.
 - Selection: a left-button drag on the empty canvas (no Space) draws a selection box (accent border,

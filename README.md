@@ -44,8 +44,13 @@ your terminals and agents. You can also run SQL.
   Moved tables are kept per drawing. Hold Space and drag with the mouse to move the diagram, as in Figma; the wheel moves it too
   (Shift+wheel: sideways). Zoom with the buttons, Ctrl+wheel or a pinch (5% to 200%); **Fit** zooms in or out until
   the whole diagram fits, and runs by itself when a new drawing appears. Click a table to put it in focus.
+- **Shows as many columns as you need.** A box shows the first 14 columns. **COLUMNS** in the toolbar
+  changes all boxes: **Titles** (only the table names), **First 14** or **All**. The tables are then placed
+  again. To change one table, click **−** in its title to minimize it, or click "… 12 more columns" to show
+  all its columns. The table menu has **Minimize** and **Show all columns** too, for all selected tables.
+  The other tables stay where they are, and a larger box goes on top of the boxes below it.
 - **Explains itself.** Each group in the diagram toolbar has a label (Layout, Show, Neighbour levels,
-  Zoom), and **?** opens a card that says what each option and each mouse action does.
+  Columns, Zoom), and **?** opens a card that says what each option and each mouse action does.
 - **Untangles the diagram.** The default layout moves the tables until their lines cross as little as
   possible: it counts the crossings of the lines as drawn and lowers them with a local search, then
   orders the parallel lines in each gap. The toolbar shows the number of crossings. A schema whose
@@ -203,7 +208,8 @@ herdr-app do tab.new --mod db-explorer --name "wp_posts" \
 ```
 
 `tab` is `data`, `structure`, `sql` or `diagram`. `"help": true` opens the diagram's help card. `sql` puts a query in the editor and runs it.
-`diagram` is `all` or `around`, `depth` is the number of levels around a table (1 to 3), `layout` is `untangled`, `clustered` or `layered`, and
+`diagram` is `all` or `around`, `depth` is the number of levels around a table (1 to 3), `layout` is `untangled`, `clustered` or `layered`, `columns` is `min` (titles only), `some` (the first
+14) or `all`, and
 `"export": true` saves the diagram once it is drawn.
 
 ### Results on real schemas

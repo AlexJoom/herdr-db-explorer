@@ -3,6 +3,14 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## Unreleased
+
+- **Minimize a table, or show all its columns.** In the diagram, click **−** in a table's title to
+  show only its name. Click "… 12 more columns" to show all its columns. The table menu has
+  **Minimize** and **Show all columns** too, and they work on all selected tables.
+- **COLUMNS in the diagram toolbar.** **Titles** shows only the table names, **First 14** the first 14
+  columns, and **All** every column. The tables are then placed again to make room.
+
 ## 1.7.0 (2026-12-03)
 
 - **Starts with your project.** DB Explorer looks at the folder of the Herdr space you are in and the
