@@ -132,3 +132,21 @@ test("countCrossings gives the same count as comparing every pair", async () => 
     assert.equal(countCrossings(routes), slow(routes));
   }
 });
+
+test("untangle-cli gives the whole quick layout through a pipe, also above 64 KiB", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { writeFileSync, mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const cols = Array.from({ length: 14 }, (_, i) => ({ name: `column_${i}`, type: "integer" }));
+  const tables = Array.from({ length: 90 }, (_, i) => ({ id: `t${i}`, name: `t${i}`, label: `t${i}`, columns: cols }));
+  const links = tables.slice(1).flatMap((t, i) => [0, 1, 2].map((k) => ({ from: t.id, fromColumn: `column_${k + 1}`, to: tables[(i * 7 + k) % (i + 1)].id, toColumn: "column_0" })));
+  const file = `${mkdtempSync(`${tmpdir()}/dbx-`)}/input.json`;
+  writeFileSync(file, JSON.stringify({ tables, links }));
+  // The reader waits before it reads, as the app's can: output still in the pipe must not be lost.
+  const cli = new URL("./untangle-cli.mjs", import.meta.url).pathname;
+  const out = execFileSync("sh", ["-c", '"$0" "$1" "$2" 1000 "" layered | (sleep 0.5; cat)', process.execPath, cli, file], { maxBuffer: 1e8 }).toString();
+  assert.ok(out.length > 65536, `the output is ${out.length} bytes`);
+  const r = JSON.parse(out);
+  assert.equal(r.boxes.length, 90);
+  assert.equal(typeof r.crossings, "number");
+});

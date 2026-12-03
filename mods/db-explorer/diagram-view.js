@@ -942,11 +942,15 @@ async function toPng(work, svg, png, width, height) {
   return false;
 }
 
-let runtime; // the path of node or bun, found once
+let runtime; // a promise of the path of node or bun (null: none), looked for once
 
-async function findRuntime() {
-  if (runtime !== undefined) return runtime;
-  runtime = null;
+// Every caller waits for the same search: the layout and the untangle search ask at the same time.
+function findRuntime() {
+  runtime ??= searchRuntime();
+  return runtime;
+}
+
+async function searchRuntime() {
   const probes = [
     ["sh", ["-c", "command -v node || command -v bun"]],
     ["sh", ["-c", 'exec "${SHELL:-sh}" -ilc "command -v node || command -v bun" 2>/dev/null']],
@@ -954,9 +958,9 @@ async function findRuntime() {
   for (const [cmd, args] of probes) {
     const r = await exec(cmd, args, { timeout: 15000 }).catch(() => null);
     const path = r?.stdout.trim().split("\n").filter((l) => l.startsWith("/")).pop();
-    if (path) { runtime = path; break; }
+    if (path) return path;
   }
-  return runtime;
+  return null;
 }
 
 // Runs a layout in Node.js or Bun: an untangle search (with `job` for its progress) or the quick layout.

@@ -3,6 +3,13 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.8.2 (2026-12-03)
+
+- **Untangled diagrams of large databases finish again.** In 1.8.1, the search ran in the window and
+  stopped at 100 %. Now it runs in Node.js or Bun again.
+- The quick layout of a large database comes complete from Node.js or Bun. Before, its output was
+  cut at 64 KiB.
+
 ## 1.8.1 (2026-12-03)
 
 - **Large diagrams no longer freeze.** A database with many links, such as 64 tables around one

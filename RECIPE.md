@@ -273,6 +273,10 @@ structure or an SQL editor for the picked table or database.
 - Herdr stops mod script that runs longer than about 50 ms at a time, in `render` and in `cx.spawn`
   tasks alike ("This view could not be re-rendered … interrupted"). The window's script engine is about
   3 times slower than Node.js. Keep each piece of work in the window short. Run large layouts outside.
+- Look for Node.js or Bun once, and give every caller the same promise: the quick layout and the
+  untangle search ask at the same time, and a caller that gets "none" runs the work in the window.
+- `untangle-cli.mjs` must not call `process.exit` after `stdout.write`: the process ends before the
+  pipe takes the output, and the app gets only the first 64 KiB.
 
 ## Done when
 

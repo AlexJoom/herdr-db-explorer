@@ -10,17 +10,22 @@ import { layout } from "./diagram.js";
 const [file, budget = "15000", progressFile, style = "untangled"] = process.argv.slice(2);
 const { tables, links } = JSON.parse(readFileSync(file, "utf8"));
 if (style === "layered") {
-  // The quick layout: too slow for a large database in the window's script engine.
+  // The quick layout: too slow for a large database in the window's script engine. No process.exit
+  // here: it ends the process before a pipe has taken all of the output (64 KiB).
   const r = layout(tables, links);
   process.stdout.write(JSON.stringify({ boxes: r.boxes, routes: r.routes, width: r.width, height: r.height, crossings: countCrossings(r.routes) }));
-  process.exit(0);
+} else {
+  untangle();
 }
-const u = (style === "clustered" ? createClusterer : createUntangler)(tables, links, { budget: Number(budget) });
-const report = () => {
-  if (!progressFile) return;
-  try { writeFileSync(progressFile, JSON.stringify({ progress: u.progress, crossings: u.crossings, start: u.startCrossings })); } catch { /* progress is a convenience */ }
-};
-report();
-while (!u.done) { u.step(300); report(); }
-const r = u.result();
-process.stdout.write(JSON.stringify({ boxes: r.boxes, routes: r.routes, width: r.width, height: r.height, crossings: r.crossings, start: u.startCrossings }));
+
+function untangle() {
+  const u = (style === "clustered" ? createClusterer : createUntangler)(tables, links, { budget: Number(budget) });
+  const report = () => {
+    if (!progressFile) return;
+    try { writeFileSync(progressFile, JSON.stringify({ progress: u.progress, crossings: u.crossings, start: u.startCrossings })); } catch { /* progress is a convenience */ }
+  };
+  report();
+  while (!u.done) { u.step(300); report(); }
+  const r = u.result();
+  process.stdout.write(JSON.stringify({ boxes: r.boxes, routes: r.routes, width: r.width, height: r.height, crossings: r.crossings, start: u.startCrossings }));
+}
