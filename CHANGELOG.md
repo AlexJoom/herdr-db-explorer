@@ -3,6 +3,14 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.8.3 (2026-12-04)
+
+- **The data grid scrolls sideways.** Before, you could not see the columns on the right. Now
+  Shift+wheel or a sideways touchpad move scrolls the grid sideways. A scroll bar at the bottom and
+  on the right shows when the data does not fit. The header and the row numbers stay in place. This
+  also applies to the SQL results.
+- **Structure shows whole comments.** A long column comment wraps onto more lines.
+
 ## 1.8.2 (2026-12-03)
 
 - **Untangled diagrams of large databases finish again.** In 1.8.1, the search ran in the window and
