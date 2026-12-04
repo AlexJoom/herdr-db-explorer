@@ -23,11 +23,15 @@ structure or an SQL editor for the picked table or database.
   then the grid.
 - **Grid.** Monospace, 11px. A 26px header row on `raised`, a 48px row-number column, 24px rows
   striped `surface`/`background`. NULL shows as dim "NULL". Column widths follow the content
-  (70–360px). It scrolls both ways. A click selects a row and opens a 340px inspector on the right
+  (70–360px). It scrolls both ways by itself: the wheel moves it (Shift+wheel and a sideways
+  touchpad move go sideways), and a 12px bar on the right and at the bottom shows when the content
+  does not fit (drag the thumb; a click beside it moves one view). The row numbers and the header
+  stay in place. Only the rows and columns in view are drawn (`visibleRange`, `clampScroll`,
+  `thumbOf` in `logic.js`). A click selects a row and opens a 340px inspector on the right
   with every column name and its full value; a click on a value copies it; **Copy row** copies
   tab-separated values; Esc or × closes it.
 - **Structure.** Three sections: Columns (name with PK/UNI/FK pills, type, null, default, extra,
-  comment), Indexes (name, unique, definition) and Foreign keys (column → target table.column as an
+  comment; the comment wraps and its row grows, so all of it shows), Indexes (name, unique, definition) and Foreign keys (column → target table.column as an
   accent link, constraint name).
 - **SQL.** The Herdr code editor (language `sql`, line numbers, theme colors for keywords, strings,
   numbers and comments), about a third of the height. Below it: a solid **Run ⌃↵** button, an
@@ -253,8 +257,8 @@ structure or an SQL editor for the picked table or database.
 
 ## Built from
 
-- `main.js`: the view. `v_virtual_list` for the sidebar and both grids (clicks through
-  `on_item_click`), `InputState` for the filter and search, `EditorState`/`Editor` for SQL,
+- `main.js`: the view. `v_virtual_list` for the sidebar (clicks through `on_item_click`); the
+  grids draw their own rows, `InputState` for the filter and search, `EditorState`/`Editor` for SQL,
   `exec("docker", …)`, `notify` for "Copied", `localStorage`.
 - `diagram.js`: the layout, pure functions. `diagram-view.js`: the Diagram tab, boxes and line
   segments as absolutely placed divs (`.absolute().left().top()`) inside one `overflow_hidden` area
@@ -275,6 +279,9 @@ structure or an SQL editor for the picked table or database.
 - zsh does not split unquoted variables; build argument lists in code, not in shell strings.
 - `herdr-app check` runs `init()`: every `docker` call goes through a `checking()` guard.
 - A virtual list refuses click handlers inside rows. Use one `on_item_click` on the list.
+- Do not put a vertical list inside a sideways scroll area: the list turns a sideways wheel or
+  touchpad move into a vertical scroll and keeps it, so the area never scrolls sideways. The
+  grids scroll both axes in one `on_scroll_wheel` handler instead.
 - The diagram's scroll area needs an explicit width and height; with only `flex_1()` nothing shows.
 - Normalise y by the smallest y, not by min(0, …): the neighbour pull can move the whole stack down.
 - A mod folder linked with `ln -s` does not reload copies that are already open. Open a new tab.

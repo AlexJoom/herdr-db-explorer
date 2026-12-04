@@ -9,6 +9,9 @@ import { checkForUpdate, installVersion, openLink, skipVersion, stopChecking } f
 
 const ROW_H = 26;
 const GRID_ROW_H = 24;
+const GRID_HEAD_H = 26;
+const NUM_W = 48; // the row number column of the grid
+const BAR_W = 12; // a grid scroll bar
 const SIDEBAR_W = 300;
 const INSPECTOR_W = 340;
 const STARTER_SQL = "-- Ctrl+Enter runs the statement under the cursor.\n-- Read-only until you switch on \"Allow changes\".\n";
@@ -946,39 +949,117 @@ export default class DbExplorer extends View {
       .child(h_flex().gap(6).child(tg.allowed ? link("dbx-forget", "Forget", (cx) => this.forgetTarget(cx)) : link("dbx-allow", "Allow this connection", (cx) => this.allowTarget(cx))));
   }
 
+  // The result grid scrolls itself on both axes: a list that scrolls inside a sideways scroll area
+  // takes the sideways wheel for itself. It draws only the rows and columns in view.
   grid(id, grid, t, emptyText) {
     const mono = settings().font_family ?? "JetBrains Mono";
     if (!grid.header.length) return v_flex().flex_1().min_h(0).items_center().justify_center().text_color(t.dim).text_size(12).child(emptyText);
-    const total = grid.widths.reduce((a, b) => a + b, 0) + 48;
+    const zoom = settings().zoom || 1;
     const rows = grid.rows;
-    const table = div().id(`${id}-x`).flex_1().min_w(0).h_full().min_h(0).overflow_x_scrollbar().font_family(mono).text_size(11)
-      .child(v_flex().min_w(total).h_full().min_h(0)
-        .child(h_flex().h(26).flex_none().bg(t.raised).border_b(1).border_color(t.border)
-          .child(div().w(48).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child("#"))
-          .children(grid.header.map((name, i) => div().w(grid.widths[i]).flex_none().h_full().flex().items_center().px(8)
-            .font_semibold().text_color(t.muted).child(div().truncate().child(name)))))
-        .child(div().flex_1().min_h(0).relative()
-          .child(v_virtual_list(`${id}-rows`, rows.length, GRID_ROW_H, (i) => `${id}-${i}`, (range) => {
-            const out = [];
-            for (let r = range.start; r < range.end; r++) {
-              const row = rows[r];
-              const picked = grid.selected === r;
-              out.push(h_flex().id(`${id}-${r}`).h(GRID_ROW_H).flex_none().border_b(1).border_color(t.border).cursor_pointer()
-                .bg(picked ? t.selected : r % 2 ? t.surface : t.background).hover((s) => s.bg(picked ? t.selected : t.hover))
-                .child(div().w(48).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child(String(r + 1)))
-                .children(row.map((value, i) => {
-                  const text = L.cellText(value);
-                  return div().w(grid.widths[i] ?? 100).flex_none().h_full().flex().items_center().px(8)
-                    .child(div().truncate().text_color(text === null ? t.dim : t.foreground).child(text ?? "NULL"));
-                })));
-            }
-            return out;
-          }).size_full().on_item_click((key, cx) => {
-            const r = Number(key.slice(id.length + 1));
-            grid.selected = grid.selected === r ? null : r;
-            cx.notify();
-          }))
-          .child(Scrollbar.vertical(`${id}-rows`).absolute().inset_0())));
+    const widths = grid.widths;
+    const content = { w: widths.reduce((a, b) => a + b, 0), h: rows.length * GRID_ROW_H };
+    const area = grid.area ?? { w: 800, h: 400 }; // the grid, in script px, from its last layout
+    const wide = content.w > area.w - NUM_W;
+    const view = { w: Math.max(0, area.w - NUM_W), h: Math.max(0, area.h - GRID_HEAD_H - (wide ? BAR_W : 0)) };
+    const tall = content.h > view.h;
+    grid.sx = L.clampScroll(grid.sx ?? 0, content.w, view.w);
+    grid.sy = L.clampScroll(grid.sy ?? 0, content.h, view.h);
+    const rowRange = L.visibleRange(grid.sy, view.h, GRID_ROW_H, rows.length);
+    const colRange = L.visibleRange(grid.sx, view.w, widths, widths.length);
+    let left = 0;
+    for (let i = 0; i < colRange.first; i++) left += widths[i];
+    const cols = [];
+    for (let i = colRange.first; i < colRange.end; i++) cols.push(i);
+    const scrollTo = (sx, sy, cx) => {
+      const x = L.clampScroll(sx, content.w, view.w);
+      const y = L.clampScroll(sy, content.h, view.h);
+      if (x === grid.sx && y === grid.sy) return false;
+      grid.sx = x;
+      grid.sy = y;
+      cx.notify();
+      return true;
+    };
+    // The cells of one line, moved sideways by the scroll; the # column stays.
+    const line = (cells) => div().flex_1().min_w(0).h_full().relative().overflow_hidden()
+      .child(h_flex().absolute().top(0).h_full().left(left - grid.sx).children(cells));
+    const header = h_flex().h(GRID_HEAD_H).flex_none().bg(t.raised).border_b(1).border_color(t.border)
+      .child(div().w(NUM_W).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child("#"))
+      .child(line(cols.map((i) => div().w(widths[i]).flex_none().h_full().flex().items_center().px(8)
+        .font_semibold().text_color(t.muted).child(div().truncate().child(grid.header[i])))));
+    const body = [];
+    for (let r = rowRange.first; r < rowRange.end; r++) {
+      const row = rows[r];
+      const picked = grid.selected === r;
+      body.push(h_flex().id(`${id}-${r}`).absolute().left(0).right(0).top(r * GRID_ROW_H - grid.sy).h(GRID_ROW_H)
+        .border_b(1).border_color(t.border).cursor_pointer()
+        .bg(picked ? t.selected : r % 2 ? t.surface : t.background).hover((s) => s.bg(picked ? t.selected : t.hover))
+        .on_click((_e, cx) => { if (grid.bar?.moved) return; grid.selected = grid.selected === r ? null : r; cx.notify(); })
+        .child(div().w(NUM_W).flex_none().h_full().flex().items_center().justify_end().pr(8).text_color(t.dim).child(String(r + 1)))
+        .child(line(cols.map((i) => {
+          const text = L.cellText(row[i]);
+          return div().w(widths[i] ?? 100).flex_none().h_full().flex().items_center().px(8)
+            .child(div().truncate().text_color(text === null ? t.dim : t.foreground).child(text ?? "NULL"));
+        }))));
+    }
+    // A scroll bar that always shows when the content does not fit. Drag the thumb, or click the track.
+    const bar = (axis) => {
+      const x = axis === "x";
+      const track = x ? view.w : view.h;
+      const th = L.thumbOf(x ? grid.sx : grid.sy, x ? content.w : content.h, track, track);
+      const dragging = grid.bar?.axis === axis;
+      const thumb = div().id(`${id}-thumb-${axis}`).absolute().rounded(4).bg(dragging ? t.muted : t.dim).hover((s) => s.bg(t.muted))
+        .when(x, (e) => e.left(th.start).w(th.size).top(2).bottom(2))
+        .when(!x, (e) => e.top(th.start).h(th.size).left(2).right(2))
+        .on_mouse_down("left", (e, cx) => {
+          grid.bar = { axis, at: x ? e.position.x / zoom : e.position.y / zoom, from: x ? grid.sx : grid.sy, scale: (x ? content.w - view.w : content.h - view.h) / Math.max(1, track - th.size), moved: false };
+          cx.stop_propagation();
+          cx.notify();
+        });
+      return div().id(`${id}-bar-${axis}`).absolute().bg(t.surface)
+        .when(x, (e) => e.left(NUM_W).right(0).bottom(0).h(BAR_W).border_t(1).border_color(t.border))
+        .when(!x, (e) => e.right(0).top(GRID_HEAD_H).w(BAR_W).bottom(wide ? BAR_W : 0).border_l(1).border_color(t.border))
+        .on_mouse_down("left", (e, cx) => {
+          // A click beside the thumb moves one view.
+          if (!e.local_position) return;
+          const at = (x ? e.local_position.x : e.local_position.y) / zoom;
+          const page = (x ? view.w : view.h) * 0.9;
+          const before = at < th.start;
+          if (x) scrollTo(grid.sx + (before ? -page : page), grid.sy, cx);
+          else scrollTo(grid.sx, grid.sy + (before ? -page : page), cx);
+          cx.stop_propagation();
+        })
+        .child(thumb);
+    };
+    const table = div().id(`${id}-area`).flex_1().min_w(0).h_full().min_h(0).relative().overflow_hidden().font_family(mono).text_size(11)
+      .on_size_change((size, cx) => {
+        const next = { w: size.width / zoom, h: size.height / zoom };
+        if (grid.area && Math.abs(grid.area.w - next.w) < 0.5 && Math.abs(grid.area.h - next.h) < 0.5) return;
+        grid.area = next;
+        cx.notify();
+      })
+      .on_scroll_wheel((e, cx) => {
+        let dx = e.delta?.x ?? 0;
+        let dy = e.delta?.y ?? 0;
+        if (e.modifiers?.shift && !dx) { dx = dy; dy = 0; }
+        scrollTo(grid.sx - dx, grid.sy - dy, cx);
+        cx.stop_propagation();
+      })
+      .on_mouse_move((e, cx) => {
+        const b = grid.bar;
+        if (!b) return;
+        if (e.pressed_button !== "left") { grid.bar = null; cx.notify(); return; }
+        const at = b.axis === "x" ? e.position.x / zoom : e.position.y / zoom;
+        const to = b.from + (at - b.at) * b.scale;
+        b.moved = true;
+        if (b.axis === "x") scrollTo(to, grid.sy, cx);
+        else scrollTo(grid.sx, to, cx);
+      })
+      .on_mouse_up("left", (_e, cx) => { if (grid.bar) { grid.bar = null; cx.notify(); } })
+      .child(v_flex().size_full()
+        .child(header)
+        .child(div().flex_1().min_h(0).relative().overflow_hidden().children(body)))
+      .when(wide, (e) => e.child(bar("x")))
+      .when(tall, (e) => e.child(bar("y")));
     return h_flex().flex_1().min_h(0).min_w(0).child(table).when(grid.selected !== null && rows[grid.selected], (e) => e.child(this.inspector(grid, t)));
   }
 
@@ -1064,14 +1145,15 @@ export default class DbExplorer extends View {
       .child(section("Columns", s.columns.length))
       .child(h_flex().h(22).flex_none().items_center().border_b(1).border_color(t.border)
         .child(th(240, "NAME")).child(th(200, "TYPE")).child(th(60, "NULL")).child(th(180, "DEFAULT")).child(th(120, "EXTRA")).child(div().flex_1().px(8).text_size(10).text_color(t.dim).child("COMMENT")))
-      .children(s.columns.map((c) => h_flex().h(24).flex_none().items_center().border_b(1).border_color(t.border).font_family(mono).text_size(11)
+      .children(s.columns.map((c) => h_flex().min_h(24).py(4).flex_none().items_start().border_b(1).border_color(t.border).font_family(mono).text_size(11)
         .child(h_flex().w(240).flex_none().px(8).gap(6).items_center().child(div().min_w(0).truncate().child(c.name))
           .when(c.key === "PRI", (e) => e.child(pill("PK", t.accent)))
           .when(c.key === "UNI", (e) => e.child(pill("UNI", t.ansi4)))
           .when(s.fks.some((f) => f.fromColumn === c.name), (e) => e.child(pill("FK", t.ansi5))))
         .child(td(200, c.type, t.muted)).child(td(60, c.nullable ? "yes" : "no", t.muted))
         .child(td(180, c.default ?? "", t.dim)).child(td(120, c.extra, t.dim))
-        .child(div().flex_1().min_w(0).px(8).truncate().text_color(t.dim).child(c.comment))))
+        // The comment wraps, so all of it shows; the row grows for it.
+        .child(div().flex_1().min_w(0).px(8).whitespace_normal().text_color(t.dim).child(c.comment ?? ""))))
       .child(section("Indexes", s.indexes.length))
       .children(s.indexes.map((x) => h_flex().h(24).flex_none().items_center().border_b(1).border_color(t.border).font_family(mono).text_size(11)
         .child(td(340, x.name)).child(td(80, x.kind, t.muted)).child(div().flex_1().min_w(0).px(8).truncate().text_color(t.muted).child(x.columns))))

@@ -575,6 +575,35 @@ export function columnWidths(header, rows) {
   });
 }
 
+// The grid scrolls itself on both axes. `offset` stays between 0 and the part that does not fit.
+export function clampScroll(offset, content, view) {
+  return Math.max(0, Math.min(offset, content - view));
+}
+
+// The items (rows, or columns of the given widths) that a window from `offset`, `view` long, shows:
+// [first, end). `size` is one number for rows of the same height, or an array of widths.
+export function visibleRange(offset, view, size, count) {
+  if (typeof size === "number") {
+    return { first: Math.max(0, Math.floor(offset / size)), end: Math.min(count, Math.ceil((offset + view) / size)) };
+  }
+  let x = 0;
+  let first = count;
+  let end = count;
+  for (let i = 0; i < count; i++) {
+    if (first === count && x + size[i] > offset) first = i;
+    if (x >= offset + view) { end = i; break; }
+    x += size[i];
+  }
+  return { first: Math.min(first, end), end };
+}
+
+// A scroll bar's thumb: where it starts and how long it is, in a track `track` long.
+export function thumbOf(offset, content, view, track) {
+  if (content <= view) return { start: 0, size: track };
+  const size = Math.max(24, Math.round(track * view / content));
+  return { start: Math.round((track - size) * offset / (content - view)), size };
+}
+
 export function formatBytes(n) {
   if (n == null || Number.isNaN(n)) return "";
   if (n < 1000) return `${n} B`;

@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  authOf, cellText, columnWidths, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
+  authOf, cellText, clampScroll, columnWidths, thumbOf, visibleRange, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
   isReadOnly, parseContainers, parseCsv, parseOutput, projectOf, rowsSql, splitStatements, statementAt, treeRows,
 } from "./logic.js";
 
@@ -288,4 +288,25 @@ test("treeRows puts the pinned project first and the rest under Other databases"
   // No pinned project, or one with no containers: no heading.
   assert.ok(!treeRows(conns, {}, "", false).some((r) => r.kind === "section"));
   assert.ok(!treeRows(conns, {}, "", false, { pinned: "zeta" }).some((r) => r.kind === "section"));
+});
+
+test("the grid scroll stays inside the content", () => {
+  assert.equal(clampScroll(-5, 1000, 300), 0);
+  assert.equal(clampScroll(900, 1000, 300), 700);
+  assert.equal(clampScroll(50, 200, 300), 0);
+});
+
+test("only the rows and columns in view are drawn", () => {
+  assert.deepEqual(visibleRange(0, 100, 24, 1000), { first: 0, end: 5 });
+  assert.deepEqual(visibleRange(48, 100, 24, 3), { first: 2, end: 3 });
+  assert.deepEqual(visibleRange(0, 150, [100, 100, 100], 3), { first: 0, end: 2 });
+  assert.deepEqual(visibleRange(150, 100, [100, 100, 100, 100], 4), { first: 1, end: 3 });
+  assert.deepEqual(visibleRange(0, 1000, [100, 100], 2), { first: 0, end: 2 });
+});
+
+test("the thumb shows how much of the content is in view", () => {
+  assert.deepEqual(thumbOf(0, 200, 300, 100), { start: 0, size: 100 });
+  assert.deepEqual(thumbOf(0, 1000, 500, 100), { start: 0, size: 50 });
+  assert.deepEqual(thumbOf(500, 1000, 500, 100), { start: 50, size: 50 });
+  assert.equal(thumbOf(0, 100000, 100, 100).size, 24);
 });
