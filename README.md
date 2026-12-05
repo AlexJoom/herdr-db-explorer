@@ -10,6 +10,9 @@ A database browser for the [Herdr](https://herdr.dev) app. It finds the MySQL, M
 PostgreSQL databases in your Docker containers and the SQLite files in your projects, and shows their
 tables, columns and rows next to your terminals and agents. You can also run SQL.
 
+If DB Explorer helps you, please star this repository. The [Herdr gallery](https://herdr.dev/gallery/?type=mods)
+sorts mods by stars, so a star helps other people find it.
+
 ## What it does
 
 - **Finds your databases.** It lists every MySQL, MariaDB and PostgreSQL container, also stopped

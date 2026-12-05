@@ -25,6 +25,19 @@ Herdr never updates a mod that was installed from GitHub. The mod is a plain cop
 - The check is the mod's only network request. If you add a network request, or change this one,
   update the Security section of `README.md`.
 
+## How people find the mod
+
+- The [Herdr gallery](https://herdr.dev/gallery/?type=mods) lists the mod because the repository has
+  the topic `herdr-mod`. It updates within one hour after a push.
+- The gallery card shows the name (the `# DB Explorer` heading of `RECIPE.md`) and `preview.png`. Its
+  blurb is the first paragraph of `RECIPE.md`, and the gallery cuts it at 500 characters.
+- The search only filters: a mod shows when the query is in its name, blurb or owner. The order comes
+  from the stars (Popular) or from the last push (New), not from the match.
+- So keep the words that people search for in the first paragraph of `RECIPE.md`: database, SQL,
+  MySQL, MariaDB, Postgres, SQLite, Docker, DDEV, query, schema and diagram. Do not put other text
+  before the first heading.
+- To see the live data, read `https://assets.herdr.dev/mods/index.json`.
+
 ## Before a commit
 
 1. `npm test` and `herdr-app check mods/db-explorer` pass.

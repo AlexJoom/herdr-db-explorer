@@ -1,8 +1,9 @@
 # DB Explorer
 
-A database browser in a Herdr tab. On the left, the MySQL, MariaDB and PostgreSQL containers of
-this computer, grouped by project, with their databases and tables. On the right, the rows, the
-structure or an SQL editor for the picked table or database.
+A database browser and SQL client in a Herdr tab, to view and query your data. It finds the MySQL,
+MariaDB and PostgreSQL (Postgres) databases in your Docker and DDEV containers, and the SQLite files
+in your projects. It needs no passwords. On the left, the databases and tables, grouped by project.
+On the right, the rows, the schema, an ER diagram or an SQL editor. Read-only by default.
 
 ## What you see
 
