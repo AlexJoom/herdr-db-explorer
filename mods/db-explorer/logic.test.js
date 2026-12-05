@@ -8,7 +8,7 @@ import { join } from "node:path";
 import {
   allColumnsSql, authOf, cellText, clampScroll, columnsSql, diagramInput, foreignKeysSql, indexesSql, parseColumns, parseForeignKeys,
   parseIndexes, parseTables, sqliteArgs, sqliteConnections, sqliteFindArgs, sqlitePlaces, tablesSql, columnWidths, thumbOf, visibleRange, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
-  isReadOnly, parseContainers, parseCsv, parseOutput, projectOf, rowsSql, splitStatements, statementAt, treeRows,
+  isReadOnly, matchProject, parseContainers, scopePlaces, parseCsv, parseOutput, projectOf, rowsSql, splitStatements, statementAt, treeRows,
 } from "./logic.js";
 
 test("engineOf knows MySQL, MariaDB, Postgres and DDEV images", () => {
@@ -373,4 +373,19 @@ sqlite3.connect(sys.argv[2]).execute("create table a(b)")`, file, join(dir, "nod
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the terminals' folders count before the space's folder", () => {
+  const space = { folder: "/h/myleanda", tabs: [{ id: "t1", active: false }, { id: "t2", active: true }] };
+  const panes = [
+    { tab: "t1", cwd: "/h/other", focused: false },
+    { tab: "t2", cwd: "/h/janhus", focused: false },
+    { tab: "t9", cwd: "/h/elsewhere", focused: true },
+    { tab: "t2", cwd: null, focused: false },
+  ];
+  const places = scopePlaces(space, panes);
+  assert.deepEqual(places, ["/h/janhus", "/h/other", "/h/myleanda"]);
+  const conns = [{ id: "a", project: "myleanda", folder: "/h/myleanda" }, { id: "b", project: "janhus", folder: "/h/janhus" }];
+  assert.equal(matchProject(conns, places, "/h").project, "janhus");
+  assert.deepEqual(scopePlaces(space, [{ tab: "t1", cwd: "/h/other", focused: true }, ...panes]).slice(0, 2), ["/h/other", "/h/janhus"]);
 });

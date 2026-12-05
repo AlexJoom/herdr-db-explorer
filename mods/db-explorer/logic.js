@@ -910,6 +910,16 @@ export const shortType = (type) => String(type ?? "")
 
 // ---------------------------------------------------------------- the project you work in
 
+// The folders you work in, the most telling first: the terminals of the space (the focused one, then
+// those of the shown tab, then the rest), and last the space's folder. The space's folder is only where
+// new terminals start, and it can be another project's folder.
+export function scopePlaces(space, panes) {
+  const tabs = new Map(space.tabs.map((tb) => [tb.id, tb]));
+  const rank = (p) => (p.focused ? 0 : tabs.get(p.tab)?.active ? 1 : 2);
+  const mine = panes.filter((p) => tabs.has(p.tab) && p.cwd).sort((a, b) => rank(a) - rank(b));
+  return [...new Set([...mine.map((p) => p.cwd), space.folder].filter(Boolean))];
+}
+
 // The project whose databases match the folders you work in (the shown space's folder and the folders
 // of its terminals). Most specific first: a folder inside a project's folder; then one project's folder
 // inside a folder (not the home folder, not /); then a folder named like a project. Null: no match.

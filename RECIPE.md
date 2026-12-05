@@ -83,9 +83,11 @@ structure or an SQL editor for the picked table or database.
 - Discovery: `docker ps -aq` and `docker inspect`. An image counts as MySQL when it matches
   mysql, mariadb, percona or `ddev-dbserver-mysql|mariadb`; as PostgreSQL for postgres, postgis,
   timescaledb, pgvector or `ddev-dbserver-postgres`.
-- Your project: at the first discovery (not with a `container` prop), the places are the shown
-  space's `folder` and the `cwd` of every pane in its tabs (`spaces()`, `panes()`; a space on another
-  machine gives none). `matchProject` picks a project: a place inside a project's folder (the longest
+- Your project: at the first discovery (not with a `container` prop), the places are the `cwd` of
+  the panes in the shown space's tabs (the focused pane first, then those of the shown tab, then the
+  rest), and last the space's `folder` (`scopePlaces`; `spaces()`, `panes()`; a space on another
+  machine gives none). The space's folder comes last: it is only where new terminals start, and it can
+  be another project's folder. `matchProject` picks a project: a place inside a project's folder (the longest
   folder wins); else a place that holds exactly one project's folder (never the home folder); else a
   place whose last folder name is a project's name. A match puts that project first (`treeRows`
   `pinned`): its project row in the accent color with a "this project" pill, its container rows with a

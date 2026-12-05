@@ -320,8 +320,7 @@ export default class DbExplorer extends View {
     try {
       const space = spaces().find((s) => s.active);
       if (space && !space.machine) {
-        const tabs = new Set(space.tabs.map((tb) => tb.id));
-        places = [space.folder, ...panes().filter((p) => tabs.has(p.tab) && p.cwd).map((p) => p.cwd)].filter(Boolean);
+        places = L.scopePlaces(space, panes());
         label = space.name;
       }
     } catch { /* no window information: show everything */ }
