@@ -281,4 +281,5 @@ npm test        # node --test, no dependencies
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Versions up to 1.9.1 were released
+under the MIT License.
