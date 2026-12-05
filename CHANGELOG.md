@@ -3,6 +3,12 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.9.1 (2026-12-05)
+
+- **"This project" follows your terminal.** Before, the folder of the space came first. That folder is
+  only where new terminals start, so it could name another project. Now the folders of the terminals
+  come first: the focused one, then those of the open tab. The space's folder comes last.
+
 ## 1.9.0 (2026-12-05)
 
 - **SQLite files.** DB Explorer finds the SQLite files in the folders of your Herdr spaces and
