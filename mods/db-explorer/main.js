@@ -95,7 +95,24 @@ async function writeSignins(change) {
   await writeTextFile(signinsFile(), JSON.stringify(change(list), null, 2), old);
 }
 
+// A SQLite file runs on this computer, with Python 3.
+const NO_PYTHON = "SQLite files need Python 3 (python3). Install it, then click Load again.";
+const sqliteFilesFile = () => `${appHome()}/data/db-explorer/sqlite-files.json`;
+
+async function python(args, timeout) {
+  const r = await exec("python3", args, { timeout }).catch(() => null);
+  if (!r || r.code === 127) throw new Error(NO_PYTHON);
+  return r;
+}
+
 async function runSql(conn, database, sql, options) {
+  if (conn.engine === "sqlite") {
+    const r = await python(L.sqliteArgs(conn.path, sql, options), L.TIMEOUT_MS * 4 + 10000);
+    const err = L.errorText(r.stderr);
+    if (err) throw new Error(err);
+    if (r.code !== 0) throw new Error(r.stderr.trim() || `python3 stopped with code ${r.code}.`);
+    return r.stdout;
+  }
   if (gate.blocked) throw new Error(gate.blocked);
   if (conn.production && !conn.confirmed) throw new Error("This container looks like production. Confirm it in the sidebar first.");
   const r = await dockerWith(conn.auth.password?.session ? conn.secret : null, L.dockerArgs(conn, database, sql, options));
@@ -196,9 +213,18 @@ export default class DbExplorer extends View {
         this.target.allowed = !this.target.remote || allowed.includes(this.target.key);
         gate.blocked = this.target.allowed ? null
           : `Docker talks to "${this.target.name}" (${this.target.host}), not to this computer. Allow it in the sidebar first.`;
-        const ids = (await docker(["ps", "-aq"], 20000)).stdout.split(/\s+/).filter(Boolean);
-        const inspect = ids.length ? (await docker(["inspect", ...ids], 20000)).stdout : "[]";
-        this.conns = L.parseContainers(inspect);
+        let containers = [];
+        let dockerError = null;
+        try {
+          const ids = (await docker(["ps", "-aq"], 20000)).stdout.split(/\s+/).filter(Boolean);
+          const inspect = ids.length ? (await docker(["inspect", ...ids], 20000)).stdout : "[]";
+          containers = L.parseContainers(inspect);
+        } catch (e) {
+          dockerError = messageOf(e);
+        }
+        const files = await this.findSqlite(containers).catch((e) => { this.sqliteError = messageOf(e); return []; });
+        this.conns = [...containers, ...files].sort((a, b) => (a.project || "~").localeCompare(b.project || "~")
+          || (a.engine === "sqlite") - (b.engine === "sqlite") || a.id.localeCompare(b.id));
         for (const saved of await readSignins()) {
           const conn = this.conns.find((c) => c.id === saved.container);
           if (!conn) continue;
@@ -209,20 +235,81 @@ export default class DbExplorer extends View {
             conn.remembered = true;
           } catch { /* an entry that no longer passes the checks is ignored */ }
         }
-        this.connsError = this.conns.length ? null : "No MySQL, MariaDB or Postgres containers found.";
+        this.connsError = this.conns.length ? null : dockerError ?? "No MySQL, MariaDB or Postgres containers and no SQLite files found.";
         const wanted = props()?.container;
         // The first time: show the databases of the project you work in, or say that there is none.
         if (!this.scope && !wanted) this.scope = this.findScope();
         const mine = this.scope?.project ? this.conns.filter((c) => c.project === this.scope.project) : [];
         const first = this.conns.find((c) => c.id === wanted) ?? mine.find((c) => c.running)
           ?? (this.conns.filter((c) => c.running).length === 1 ? this.conns.find((c) => c.running) : null);
+        // (A file counts as running: it opens on its own when it is the only database, or in your project.)
         if (first && !this.open[first.id]) this.toggleConn(first, cx);
+        // A file just dropped on the sidebar opens.
+        const dropped = this.afterDiscover && this.conns.find((c) => c.id === this.afterDiscover);
+        this.afterDiscover = null;
+        if (dropped && !this.open[dropped.id]?.expanded) this.toggleConn(dropped, cx);
         if (first && props()?.signin) this.openSignin(first, cx);
       } catch (e) {
         this.connsError = messageOf(e);
       }
       this.discovering = false;
       cx.notify();
+    });
+  }
+
+  // The SQLite files in the folders of the spaces and terminals on this computer, and the files
+  // dropped on the sidebar. A file in a project's folder belongs to that project.
+  async findSqlite(containers) {
+    if (checking()) return [];
+    this.sqliteError = null;
+    let folders = [];
+    let projects = [];
+    try {
+      const local = spaces().filter((sp) => !sp.machine);
+      const tabs = new Set(local.flatMap((sp) => sp.tabs.map((tb) => tb.id)));
+      folders = [...local.map((sp) => sp.folder), ...panes().filter((p) => tabs.has(p.tab) && p.cwd).map((p) => p.cwd)].filter(Boolean);
+    } catch { /* no window information */ }
+    const places = L.sqlitePlaces(folders, home());
+    // A project is a container's project with its folder, or else the folder of a space, by its name.
+    const seen = new Set();
+    for (const c of containers) if (c.project && c.folder && !seen.has(c.folder)) { seen.add(c.folder); projects.push({ project: c.project, folder: c.folder }); }
+    for (const p of places) if (!seen.has(p)) { seen.add(p); projects.push({ project: p.split("/").at(-1), folder: p }); }
+    this.droppedSqlite = JSON.parse((await readTextFile(sqliteFilesFile()).catch(() => null)) || "[]");
+    const look = [...places, ...this.droppedSqlite];
+    if (!look.length) return [];
+    const r = await python(L.sqliteFindArgs(look), 20000);
+    if (r.code !== 0) throw new Error(L.errorText(r.stderr) ?? r.stderr.trim());
+    return L.sqliteConnections(JSON.parse(r.stdout || "[]"), projects, home());
+  }
+
+  // Files dropped on the sidebar: the SQLite ones are kept, and show from now on.
+  dropSqlite(paths, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const r = await python(L.sqliteFindArgs(paths, 0), 20000);
+        const found = JSON.parse(r.stdout || "[]").map(([path]) => path);
+        if (!found.length) { notify({ title: "Not a SQLite file", body: paths.length === 1 ? paths[0] : `${paths.length} files`, level: "warning" }); return; }
+        await exec("mkdir", ["-p", `${appHome()}/data/db-explorer`]);
+        const old = await readTextFile(sqliteFilesFile()).catch(() => null);
+        const list = [...new Set([...JSON.parse(old || "[]"), ...found])];
+        await writeTextFile(sqliteFilesFile(), JSON.stringify(list, null, 2), old);
+        this.afterDiscover = `sqlite:${found[0]}`;
+        this.refresh(cx);
+      } catch (e) {
+        notify({ title: "Could not add the file", body: messageOf(e), level: "error" });
+      }
+      cx.notify();
+    });
+  }
+
+  // Removes a dropped file from the list. The file itself stays.
+  forgetSqlite(conn, cx) {
+    cx.spawn(async (cx) => {
+      const old = await readTextFile(sqliteFilesFile()).catch(() => null);
+      const list = JSON.parse(old || "[]").filter((p) => p !== conn.path);
+      await writeTextFile(sqliteFilesFile(), JSON.stringify(list, null, 2), old).catch(() => {});
+      if (this.sel?.connId === conn.id) this.sel = null;
+      this.refresh(cx);
     });
   }
 
@@ -744,6 +831,7 @@ export default class DbExplorer extends View {
     else if (row.kind === "start") this.startContainer(row.conn, cx);
     else if (row.kind === "confirm") this.confirmProduction(row.conn, cx);
     else if (row.kind === "signin") this.openSignin(row.conn, cx);
+    else if (row.kind === "forget") this.forgetSqlite(row.conn, cx);
   }
 
   copy(text, cx) {
@@ -771,7 +859,7 @@ export default class DbExplorer extends View {
   }
 
   engineBadge(conn, t) {
-    const label = conn.engine === "pg" ? "pg" : /maria/i.test(conn.image) ? "maria" : "mysql";
+    const label = conn.engine === "pg" ? "pg" : conn.engine === "sqlite" ? "sqlite" : /maria/i.test(conn.image) ? "maria" : "mysql";
     return div().flex_none().px(5).rounded(3).text_size(9).border_1().border_color(t.border).text_color(t.muted).child(label);
   }
 
@@ -790,10 +878,10 @@ export default class DbExplorer extends View {
         .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(color).child(L.shortFolder(row.folder)))
         .when(Boolean(row.pinned), (e) => e.child(div().flex_none().px(5).rounded(3).text_size(9).border_1().border_color(t.accent).text_color(t.accent).child("this project")));
     }
-    if (row.kind === "note" || row.kind === "start" || row.kind === "confirm" || row.kind === "signin") {
+    if (row.kind === "note" || row.kind === "start" || row.kind === "confirm" || row.kind === "signin" || row.kind === "forget") {
       const color = row.kind === "start" || row.tone === "accent" ? t.accent : row.kind === "confirm" ? t.ansi1 : row.tone === "error" ? t.ansi1 : t.dim;
       return base.pl(14 + row.depth * 14).text_size(11).text_color(color).tooltip(row.text)
-        .when(row.kind === "start" || row.kind === "confirm" || row.kind === "signin", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+        .when(row.kind === "start" || row.kind === "confirm" || row.kind === "signin" || row.kind === "forget", (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
         .child(div().min_w(0).truncate().child(row.text));
     }
     if (row.kind === "conn") {
@@ -803,8 +891,9 @@ export default class DbExplorer extends View {
         .when(sel?.connId === c.id && !sel?.db, (e) => e.bg(t.selected))
         .child(chevron(row.expanded))
         .child(div().w(7).h(7).flex_none().rounded(4).bg(c.running ? t.done : t.dim))
-        .tooltip(`${c.image} · reads as ${L.signedInAs(c)}${c.auth.read ? `, changes as ${c.auth.user}` : ""}${c.production ? " · looks like production" : ""}`)
-        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(c.running ? t.foreground : t.muted).child(c.id))
+        .tooltip(c.engine === "sqlite" ? `${c.image} · SQLite file, read-only until you allow changes`
+          : `${c.image} · reads as ${L.signedInAs(c)}${c.auth.read ? `, changes as ${c.auth.user}` : ""}${c.production ? " · looks like production" : ""}`)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().text_color(c.running ? t.foreground : t.muted).child(c.name ?? c.id))
         .when(Boolean(c.production), (e) => e.child(div().flex_none().px(5).rounded(3).text_size(9).bg(t.ansi1).text_color(t.accent_foreground).child("prod")))
         .child(this.engineBadge(c, t));
     }
@@ -830,13 +919,16 @@ export default class DbExplorer extends View {
     const withStart = [];
     for (const row of rows) {
       withStart.push(row);
-      if (row.kind === "conn" && row.expanded && row.conn.running && !(row.conn.production && !row.conn.confirmed)) {
+      if (row.kind === "conn" && row.expanded && row.conn.running && row.conn.engine !== "sqlite" && !(row.conn.production && !row.conn.confirmed)) {
         const cs = this.open[row.conn.id];
         const refused = cs?.error && L.isAuthError(cs.error);
         withStart.push({
           kind: "signin", key: `g/${row.conn.id}`, depth: 1, conn: row.conn, tone: refused ? "error" : row.conn.auth.manual ? "accent" : "dim",
           text: refused ? "Sign-in refused. Click to enter user and password." : row.conn.auth.manual ? `Signed in as ${row.conn.auth.user}${row.conn.remembered ? " (remembered)" : ""}. Click to change.` : "Sign in as another user…",
         });
+      }
+      if (row.kind === "conn" && row.expanded && row.conn.engine === "sqlite" && this.droppedSqlite?.includes(row.conn.path)) {
+        withStart.push({ kind: "forget", key: `f/${row.conn.id}`, depth: 1, conn: row.conn, text: "Dropped on the sidebar. Click to remove it from the list." });
       }
       if (row.kind === "conn" && row.expanded && row.conn.production && !row.conn.confirmed) {
         withStart.push({ kind: "confirm", key: `p/${row.conn.id}`, depth: 1, text: "Looks like production. Click to connect (read-only).", conn: row.conn });
@@ -852,9 +944,11 @@ export default class DbExplorer extends View {
     this.listIndex = new Map(withStart.map((r) => [r.key, r]));
     const icon = svg("mods/db-explorer/refresh.svg").size(14).flex_none().text_color(t.muted);
     return v_flex().w(SIDEBAR_W).flex_none().h_full().min_h(0).bg(t.chrome).border_r(1).border_color(t.border)
+      .on_drop((event, cx) => this.dropSqlite(event.paths, cx))
       .child(h_flex().h(42).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("DB Explorer"))
-        .child(div().text_size(11).text_color(t.dim).child(`${this.conns.filter((c) => c.running).length}/${this.conns.length} running`))
+        .child(div().text_size(11).text_color(t.dim).tooltip("Containers that run, of all database containers")
+          .child(`${this.conns.filter((c) => c.running && c.engine !== "sqlite").length}/${this.conns.filter((c) => c.engine !== "sqlite").length} running`))
         .child(div().flex_1())
         .child(div().id("dbx-system").h(22).px(6).flex().items_center().rounded(5).text_size(10).cursor_pointer()
           .text_color(this.showSystem ? t.foreground : t.dim).hover((s) => s.bg(t.hover))
@@ -869,7 +963,8 @@ export default class DbExplorer extends View {
       .when(Boolean(this.scope?.none) && !this.scope?.hidden, (e) => e.child(this.scopeBanner(t)))
       .child(h_flex().flex_none().px(8).py(6).border_b(1).border_color(t.border).child(this.inputBox("filter", this.filterInput, t)))
       .when(Boolean(this.connsError), (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.ansi1).child(this.connsError)))
-      .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers…")))
+      .when(Boolean(this.sqliteError), (e) => e.child(div().flex_none().px(12).py(6).text_size(11).text_color(t.ansi1).child(this.sqliteError)))
+      .when(!this.connsError && this.discovering && !this.conns.length, (e) => e.child(div().flex_none().p(12).text_size(11).text_color(t.dim).child("Looking for database containers and SQLite files…")))
       .child(div().flex_1().min_h(0).relative().px(6).py(4)
         .child(v_virtual_list("dbx-tree", withStart.length, ROW_H, (i) => withStart[i]?.key ?? String(i),
           (range) => withStart.slice(range.start, range.end).map((row) => this.treeRow(row, t))).size_full()
@@ -1102,7 +1197,7 @@ export default class DbExplorer extends View {
   header(t) {
     const conn = this.conn(this.sel.connId);
     const tb = this.sel.table;
-    const parts = [conn.project, conn.id, this.sel.db].filter(Boolean);
+    const parts = [conn.project, conn.name ?? conn.id, conn.engine === "sqlite" ? null : this.sel.db].filter(Boolean);
     return h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
       .child(div().flex_none().text_color(t.dim).text_size(12).child(parts.join("  ›  ")))
       .when(Boolean(tb), (e) => e.child(div().text_color(t.dim).child("›")).child(div().min_w(0).truncate().font_semibold().child(L.tableLabel(conn.engine, tb))))
@@ -1188,17 +1283,24 @@ export default class DbExplorer extends View {
         .child(div().flex_1())
         .child(div().text_size(11).text_color(t.muted).child(q.info)))
       .when(writes, (e) => e.child(div().flex_none().px(14).py(4).bg(t.ansi1).text_color(t.accent_foreground).text_size(11)
-        .child(`Changes are allowed on ${this.sel.connId} / ${this.sel.db}. Statements run for real.`)))
+        .child(`Changes are allowed on ${this.conn(this.sel.connId)?.engine === "sqlite" ? this.conn(this.sel.connId).image : `${this.sel.connId} / ${this.sel.db}`}. Statements run for real.`)))
       .when(Boolean(q.error), (e) => e.child(this.errorBar(q.error, t)))
       .child(this.grid("dbx-sql", q.grid, t, q.loading ? "Running…" : q.info ? q.info : "Results appear here."));
   }
 
   welcome(t) {
-    const running = this.conns.filter((c) => c.running).length;
+    const containers = this.conns.filter((c) => c.engine !== "sqlite");
+    const running = containers.filter((c) => c.running).length;
+    const files = this.conns.length - containers.length;
+    const found = [
+      containers.length ? `${containers.length} database container${containers.length === 1 ? "" : "s"} found, ${running} running.` : "",
+      files ? `${files} SQLite file${files === 1 ? "" : "s"} found.` : "",
+    ].filter(Boolean).join(" ");
     return v_flex().flex_1().min_w(0).h_full().items_center().justify_center().gap(8).text_color(t.muted)
       .child(div().text_size(16).font_semibold().text_color(t.foreground).child("DB Explorer"))
-      .child(div().text_size(12).child(this.conns.length ? `${this.conns.length} database containers found, ${running} running.` : "Looking for database containers…"))
-      .child(div().text_size(12).text_color(t.dim).child("Pick a container, then a database or a table on the left."));
+      .child(div().text_size(12).child(found || (this.discovering ? "Looking for database containers and SQLite files…" : "No databases found.")))
+      .child(div().text_size(12).text_color(t.dim).child("Pick a container or a file, then a database or a table on the left."))
+      .child(div().text_size(12).text_color(t.dim).child("To add a SQLite file, drop it on the sidebar."));
   }
 
   render(cx) {

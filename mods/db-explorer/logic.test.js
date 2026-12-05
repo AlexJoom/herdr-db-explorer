@@ -1,8 +1,13 @@
 // Run with: node --test mods/db-explorer/
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
-  authOf, cellText, clampScroll, columnWidths, thumbOf, visibleRange, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
+  allColumnsSql, authOf, cellText, clampScroll, columnsSql, diagramInput, foreignKeysSql, indexesSql, parseColumns, parseForeignKeys,
+  parseIndexes, parseTables, sqliteArgs, sqliteConnections, sqliteFindArgs, sqlitePlaces, tablesSql, columnWidths, thumbOf, visibleRange, dockerArgs, engineOf, errorText, filterTables, firstWord, formatBytes,
   isReadOnly, parseContainers, parseCsv, parseOutput, projectOf, rowsSql, splitStatements, statementAt, treeRows,
 } from "./logic.js";
 
@@ -309,4 +314,63 @@ test("the thumb shows how much of the content is in view", () => {
   assert.deepEqual(thumbOf(0, 1000, 500, 100), { start: 0, size: 50 });
   assert.deepEqual(thumbOf(500, 1000, 500, 100), { start: 50, size: 50 });
   assert.equal(thumbOf(0, 100000, 100, 100).size, 24);
+});
+
+test("SQLite: the folders to search leave out home, / and folders inside others", () => {
+  const places = sqlitePlaces(["/home/a/p", "/home/a/p/sub", "~", "/", "~/q/", "/home/a", "relative", "/tmp"], "/home/a");
+  assert.deepEqual(places, ["/home/a/p", "/home/a/q"]);
+});
+
+test("SQLite: a file in a project's folder belongs to that project", () => {
+  const conns = sqliteConnections([["/home/a/p/database/app.sqlite", ""], ["/home/a/x.db", ""], ["/home/a/p/r/data/b.db", "/home/a/p/r"]],
+    [{ project: "p", folder: "/home/a/p" }, { project: "compose-r", folder: "/home/a/p/r" }], "/home/a");
+  assert.equal(conns[2].project, "compose-r");
+  assert.equal(conns[2].name, "data/b.db");
+  assert.equal(sqliteConnections([["/home/a/p/s/x.db", "/home/a/p/s"]], [{ project: "p", folder: "/home/a/p" }], "/home/a")[0].project, "s");
+  assert.equal(conns[0].project, "p");
+  assert.equal(conns[0].name, "database/app.sqlite");
+  assert.equal(conns[0].engine, "sqlite");
+  assert.equal(conns[0].auth.database, "main");
+  assert.equal(conns[1].project, "");
+  assert.equal(conns[1].name, "x.db");
+  assert.equal(conns[1].image, "~/x.db");
+});
+
+const hasPython = (() => { try { execFileSync("python3", ["-c", "import sqlite3"]); return true; } catch { return false; } })();
+
+test("SQLite: the helper finds files and runs the catalog queries", { skip: !hasPython }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "dbx-sqlite-"));
+  try {
+    mkdirSync(join(dir, "database"));
+    mkdirSync(join(dir, "node_modules"));
+    const file = join(dir, "database", "app.sqlite");
+    execFileSync("python3", ["-c", `import sqlite3, sys
+c = sqlite3.connect(sys.argv[1])
+c.executescript("""create table users(id integer primary key, name text not null, pic blob);
+create table posts(id integer primary key, user_id integer references users, title text);
+create index posts_title on posts(title);
+insert into users(name, pic) values ('Ana', x'0102'), ('Bob, "B"', null);""")
+c.commit()
+sqlite3.connect(sys.argv[2]).execute("create table a(b)")`, file, join(dir, "node_modules", "x.sqlite")]);
+    writeFileSync(join(dir, "fake.db"), "not a database");
+    mkdirSync(join(dir, ".git"));
+    assert.deepEqual(JSON.parse(execFileSync("python3", sqliteFindArgs([dir]), { encoding: "utf8" })), [[file, dir]]);
+    const run = (sql, o) => execFileSync("python3", sqliteArgs(file, sql, o), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const tables = parseTables("sqlite", run(tablesSql("sqlite", "main")));
+    assert.deepEqual(tables.map((t) => t.name), ["posts", "users"]);
+    const users = tables[1];
+    const cols = parseColumns("sqlite", run(columnsSql("sqlite", "main", users)));
+    assert.deepEqual(cols.map((c) => [c.name, c.key, c.nullable, c.extra]), [["id", "PRI", false, "rowid"], ["name", "", false, ""], ["pic", "", true, ""]]);
+    assert.deepEqual(parseIndexes("sqlite", run(indexesSql("sqlite", "main", tables[0]))).map((x) => x.columns), ["title"]);
+    const fks = parseForeignKeys("sqlite", run(foreignKeysSql("sqlite", "main", null)));
+    assert.deepEqual(fks.map((f) => [f.fromTable, f.fromColumn, f.toTable, f.toColumn]), [["posts", "user_id", "users", "id"]]);
+    const rows = parseOutput("sqlite", run(rowsSql("sqlite", users, cols, "")));
+    assert.deepEqual(rows.rows, [["1", "Ana", "[2 bytes]"], ["2", 'Bob, "B"', null]]);
+    assert.equal(parseOutput("sqlite", run(rowsSql("sqlite", users, cols, "_"))).rows.length, 0);
+    assert.throws(() => run("insert into users(name) values ('x')"), /readonly/);
+    assert.equal(run("insert into users(name) values ('x')", { readOnly: false }).trim(), "ROWS CHANGED 1");
+    assert.equal(diagramInput("sqlite", run(allColumnsSql("sqlite", "main")), run(foreignKeysSql("sqlite", "main", null))).links.length, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

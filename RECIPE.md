@@ -6,12 +6,16 @@ structure or an SQL editor for the picked table or database.
 
 ## What you see
 
-- **Sidebar, 300px, chrome background.** A 42px header: "DB Explorer", "6/11 running", a `sys`
+- **Sidebar, 300px, chrome background.** A 42px header: "DB Explorer", "6/11 running" (containers
+  only, not SQLite files), a `sys`
   toggle (show system databases) and a refresh icon that spins while anything loads. Below it, a
   filter box for table names. Then one list with 26px rows:
   - A project row: the project name in small uppercase, dim, and its folder with `~` for home.
   - A container row: a chevron, a 7px dot (theme `done` color when running, `dim` when stopped),
-    the container name in semibold, and an engine badge: `mysql`, `maria` or `pg`.
+    the container name in semibold, and an engine badge: `mysql`, `maria` or `pg`. A SQLite file
+    row is the same, with its path in the project (`database/app.sqlite`) and the badge `sqlite`;
+    under it the database `main`, which opens by itself. A dropped file, when expanded, has a dim
+    row "Dropped on the sidebar. Click to remove it from the list."
   - A database row, indented, with the number of tables once loaded. System databases are muted.
   - A table row, indented more, with the estimated row count (1.2k, 3.4M) or `view`.
   - Note rows: "Loading…", errors in red, and "Stopped. Click to start it" in the accent color.
@@ -89,6 +93,31 @@ structure or an SQL editor for the picked table or database.
   border, muted) and every other project as before. No box for a match. No match: a box "No database
   for this project", "No database container belongs to <place>. All databases show." (or "This space
   has no project folder.") with ✕ to hide it. Load again keeps the choice.
+- SQLite files: `python3` runs `SQLITE_PY` (in `logic.js`) with `-c`; the mod needs no file of its
+  own and no `sqlite3` command. `find <depth> <extensions> <skip> <places…>` walks the places (the
+  `folder` of every space on this computer and the `cwd` of their panes, by `sqlitePlaces`: no home
+  folder, no /, no folder inside another one), 4 levels deep, without hidden folders and
+  `node_modules`, `vendor`, `venv`, `__pycache__`, `target`, `dist`, `build`, `Library`,
+  `site-packages`, and stops after 8 s. A file counts when its name ends in `.sqlite`, `.sqlite3`,
+  `.db`, `.db3` or `.s3db` and its first 16 bytes are "SQLite format 3\0". It prints
+  `[[path, git folder or ""], …]`. `sqliteConnections` gives each file the project with the longest
+  folder that holds it: a container's Compose project, the git repository (its folder name), or a
+  space folder. The connection id is `sqlite:<path>`, `name` the path inside the project, `image` the
+  path with `~`, `auth.database` "main", `running` true. Files dropped on the sidebar (`on_drop`) are
+  checked with depth 0 and kept in `data/db-explorer/sqlite-files.json`; a "Not a SQLite file"
+  notification refuses others. Discovery lists containers first, then files, per project. Without
+  Docker, the files still show. Without `python3`: "SQLite files need Python 3 (python3). Install
+  it, then click Load again."
+- A SQLite query: `python3 -c SQLITE_PY query <path> <sql> <read-only 1|0> <row limit> <ms> <NULL
+  marker> <byte limit>`. It opens `file:<path>?mode=ro` (or `mode=rw` with Allow changes) and sets
+  `PRAGMA query_only = ON` when read-only; a progress handler stops it after the time limit
+  ("statement timeout"). It splits statements with `sqlite3.complete_statement`, runs them in order,
+  and writes the last result as CSV in the psql form (header, NULL marker), so `parsePgOutput` reads
+  it; a blob is "[N bytes]". Without a result: "ROWS CHANGED N". Errors: "ERROR: …" on stderr. The
+  catalog queries use `sqlite_master`, `pragma_table_xinfo`, `pragma_index_list`/`pragma_index_info`
+  and `pragma_foreign_key_list` (a key without a target column takes the target's primary key). A
+  single `INTEGER PRIMARY KEY` is NOT NULL, with extra "rowid". The row query shows a blob as its
+  size and uses `LIKE … ESCAPE '\'`. `PRAGMA` counts as a read.
 - Sign-in: DDEV uses root/root (MySQL) or db/db (PostgreSQL). Otherwise the root password variable,
   then the app user variables, then no password. The command only names the variable.
 - Every query is `docker exec <container> sh -c <script> sh <user> <database> <sql> <literal>`.
@@ -267,7 +296,7 @@ structure or an SQL editor for the picked table or database.
 - `update.js`: the check for new versions and the update; `version.js`: version and tag parsing,
   pure functions.
 - `logic.js`: everything that can run under `node --test`: discovery, sign-in, scripts, parsers,
-  SQL for both engines, the statement splitter, the read-only check, the tree rows.
+  SQL for the three engines, the SQLite helper (`SQLITE_PY`), the statement splitter, the read-only check, the tree rows.
 - `mod.json`: `place: none` and a palette entry. `refresh.svg`.
 - Credits: adapted from herdr-postgres by Thies Edeling (MIT).
 
@@ -277,7 +306,11 @@ structure or an SQL editor for the picked table or database.
 - `max_execution_time` exists only in MySQL; MariaDB rejects it. Do not add it to the shared setup.
 - `--safe-updates` also sets `max_join_size` and breaks reads of big tables. Use `sql_select_limit`.
 - zsh does not split unquoted variables; build argument lists in code, not in shell strings.
-- `herdr-app check` runs `init()`: every `docker` call goes through a `checking()` guard.
+- `herdr-app check` runs `init()`: every `docker` call goes through a `checking()` guard, and the
+  SQLite search too.
+- `exec` cannot set environment variables. Give the Python helper its values as arguments.
+- In SQLite, `LIKE` has no escape character unless the query names one: `ESCAPE '\'`.
+- `sqlite3.connect` with a `file:` URI needs `uri=True`, and the path must be URL-quoted.
 - A virtual list refuses click handlers inside rows. Use one `on_item_click` on the list.
 - Do not put a vertical list inside a sideways scroll area: the list turns a sideways wheel or
   touchpad move into a vertical scroll and keeps it, so the area never scrolls sideways. The
@@ -296,7 +329,8 @@ structure or an SQL editor for the picked table or database.
 ## Done when
 
 - The sidebar lists every database container with its project and folder, and running ones expand
-  to their databases and tables.
+  to their databases and tables. The SQLite files of the spaces show under their projects, and
+  open to their tables.
 - A table shows its first rows, a search narrows them, and a row click opens the inspector.
 - Structure shows columns, indexes and foreign keys, and a foreign key opens its target table.
 - `SELECT` runs and shows rows with a count and a time; `DELETE` is refused until

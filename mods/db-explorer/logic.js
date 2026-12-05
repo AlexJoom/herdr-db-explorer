@@ -182,6 +182,140 @@ export function dockerArgs(conn, database, sql, { readOnly = true, limitRows = f
   return ["exec", ...env, conn.id, "sh", "-c", script, "sh", auth.user, database ?? "", sql, literal];
 }
 
+// ---------------------------------------------------------------------------
+// SQLite files
+
+// SQLite runs on this computer with Python 3 and its built-in sqlite3 module: the sqlite3 command is
+// often not installed. "find" lists the SQLite files in folders (or checks single files); "query"
+// runs SQL in one file and writes CSV in the psql form, so the Postgres parser reads it.
+export const SQLITE_EXTENSIONS = [".sqlite", ".sqlite3", ".db", ".db3", ".s3db"];
+const SQLITE_SKIP = ["node_modules", "vendor", "venv", "__pycache__", "target", "dist", "build", "Library", "site-packages"];
+export const SQLITE_PY = `import sys, os, json, csv, time, sqlite3, urllib.parse
+MAGIC = b"SQLite format 3\\x00"
+def is_sqlite(p):
+    try:
+        with open(p, "rb") as h:
+            return h.read(16) == MAGIC
+    except OSError:
+        return False
+def repo(p, stop):
+    d = os.path.dirname(p)
+    while d.startswith(stop) and d != os.path.dirname(d):
+        if os.path.exists(os.path.join(d, ".git")): return d
+        if d == stop: break
+        d = os.path.dirname(d)
+    return ""
+def find(roots, depth, ext, skip):
+    found, start = {}, time.monotonic()
+    for root in roots:
+        root = os.path.abspath(root)
+        if os.path.isfile(root):
+            if is_sqlite(root): found[root] = repo(root, os.sep)
+            continue
+        base = root.rstrip(os.sep).count(os.sep)
+        for d, dirs, files in os.walk(root):
+            if time.monotonic() - start > 8: break
+            deep = d.count(os.sep) - base >= depth
+            dirs[:] = [] if deep else [x for x in dirs if not x.startswith(".") and x not in skip]
+            for f in files:
+                if f.lower().endswith(ext):
+                    p = os.path.join(d, f)
+                    if is_sqlite(p): found[p] = repo(p, root)
+    print(json.dumps(sorted([p, r] for p, r in found.items())))
+def split(sql):
+    out, buf = [], ""
+    for part in sql.split(";"):
+        buf += part
+        if sqlite3.complete_statement(buf + ";"):
+            if buf.strip(): out.append(buf)
+            buf = ""
+        else:
+            buf += ";"
+    if buf.strip(): out.append(buf)
+    return out
+def cell(v, null):
+    if v is None: return null
+    if isinstance(v, bytes): return "[%d bytes]" % len(v)
+    return str(v)
+def query(path, sql, read_only, limit, timeout_ms, null, out_limit):
+    uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + ("?mode=ro" if read_only else "?mode=rw")
+    con = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+    start = time.monotonic()
+    con.set_progress_handler(lambda: 1 if (time.monotonic() - start) * 1000 > timeout_ms else 0, 10000)
+    if read_only: con.execute("PRAGMA query_only = ON")
+    result, before = None, con.total_changes
+    for st in split(sql):
+        cur = con.execute(st)
+        if cur.description:
+            result = ([c[0] for c in cur.description], cur.fetchmany(limit) if limit else cur.fetchall())
+        else:
+            result = None
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if result is None:
+        print("ROWS CHANGED %d" % (con.total_changes - before))
+        return
+    w = csv.writer(sys.stdout, lineterminator="\\n")
+    w.writerow(result[0])
+    size = 0
+    for row in result[1]:
+        line = [cell(v, null) for v in row]
+        size += sum(len(x) for x in line) + len(line)
+        if size > out_limit: break
+        w.writerow(line)
+try:
+    a = sys.argv
+    if a[1] == "find": find(a[5:], int(a[2]), tuple(json.loads(a[3])), set(json.loads(a[4])))
+    else: query(a[2], a[3], a[4] == "1", int(a[5]), int(a[6]), a[7], int(a[8]))
+except sqlite3.OperationalError as e:
+    msg = str(e)
+    print("ERROR: " + ("statement timeout" if msg == "interrupted" else msg), file=sys.stderr)
+    sys.exit(1)
+except Exception as e:
+    print("ERROR: " + str(e), file=sys.stderr)
+    sys.exit(1)
+`;
+
+// The arguments for python3 that run SQL in a SQLite file. The file opens read-only unless changes
+// are allowed. SQL and path are arguments, so no shell reads them.
+export function sqliteArgs(path, sql, { readOnly = true, limitRows = false } = {}) {
+  return ["-c", SQLITE_PY, "query", path, sql, readOnly ? "1" : "0", String(limitRows ? RESULT_LIMIT : 0),
+    String(readOnly ? TIMEOUT_MS : TIMEOUT_MS * 4), NULL_MARK, String(OUTPUT_LIMIT)];
+}
+
+// The arguments for python3 that list the SQLite files in folders (and check single files).
+export function sqliteFindArgs(places, depth = 4) {
+  return ["-c", SQLITE_PY, "find", String(depth), JSON.stringify(SQLITE_EXTENSIONS), JSON.stringify(SQLITE_SKIP), ...places];
+}
+
+// The folders to look in for SQLite files: the folders of the spaces and terminals, without the
+// home folder and / (too large), and without folders inside another one in the list.
+export function sqlitePlaces(folders, home) {
+  const norm = (p) => String(p ?? "").replace(/^~(?=\/|$)/, home ?? "~").replace(/\/+$/, "");
+  const list = [...new Set(folders.map(norm))].filter((p) => p.startsWith("/") && p !== norm(home) && p.split("/").length > 2);
+  list.sort((a, b) => a.length - b.length);
+  const out = [];
+  for (const p of list) if (!out.some((q) => p === q || p.startsWith(`${q}/`))) out.push(p);
+  return out;
+}
+
+// SQLite files ([path, git repository folder or ""]) → connections. A file belongs to the project
+// with the closest folder: a container's project, its git repository (by its name), or a space's folder.
+export function sqliteConnections(found, projects, home) {
+  const short = (p) => (home && p.startsWith(`${home}/`) ? `~${p.slice(home.length)}` : p);
+  return found.map((entry) => {
+    const [path, repo] = Array.isArray(entry) ? entry : [entry, ""];
+    const options = [...projects, ...(repo ? [{ project: repo.split("/").at(-1), folder: repo }] : [])];
+    // The longest folder wins; at the same length, the one listed first (a container's project).
+    const owner = options.filter((p) => path.startsWith(`${p.folder}/`)).sort((a, b) => b.folder.length - a.folder.length)[0];
+    const name = path.split("/").at(-1);
+    const rel = owner ? path.slice(owner.folder.length + 1) : short(path);
+    return {
+      id: `sqlite:${path}`, engine: "sqlite", path, name: owner ? rel : name, image: short(path), running: true, state: "file",
+      auth: { user: "", database: "main" }, project: owner?.project ?? "", folder: owner?.folder ?? "", production: false,
+    };
+  });
+}
+
 // Host and port go into the script as text, so only plain values pass.
 export function safeHost(host) {
   const h = String(host ?? "").trim();
@@ -213,7 +347,7 @@ export function manualAuth({ host, port, user, password, database }) {
 // Does an error mean the sign-in was refused?
 export const isAuthError = (message) => /access denied|authentication failed|no password supplied|password authentication|role ".*" does not exist|unknown user|not allowed to connect/i.test(String(message ?? ""));
 
-export const versionSql = (engine) => (engine === "mysql" ? "SELECT VERSION() AS version, CURRENT_USER() AS who" : "select version() as version, current_user as who");
+export const versionSql = (engine) => (engine === "sqlite" ? "SELECT sqlite_version() AS version, '' AS who" : engine === "mysql" ? "SELECT VERSION() AS version, CURRENT_USER() AS who" : "select version() as version, current_user as who");
 
 export const signedInAs = (conn, readOnly = true) => (readOnly && conn.auth.read ? conn.auth.read.user : conn.auth.user);
 
@@ -329,9 +463,11 @@ const likePattern = (term) => `%${term.replace(/[\\%_]/g, "\\$&")}%`;
 export const SYSTEM_DATABASES = {
   mysql: new Set(["information_schema", "mysql", "performance_schema", "sys"]),
   pg: new Set(["postgres"]),
+  sqlite: new Set(),
 };
 
 export function databasesSql(engine) {
+  if (engine === "sqlite") return "SELECT 'main' AS name";
   return engine === "mysql"
     ? "SELECT schema_name AS name FROM information_schema.schemata ORDER BY schema_name"
     : "select datname as name from pg_database where datallowconn and not datistemplate order by datname";
@@ -352,6 +488,10 @@ const PG_PARTS = `with recursive tree(root, oid) as (
 `;
 
 export function tablesSql(engine, database) {
+  if (engine === "sqlite") {
+    return `SELECT name, '' AS schema, type AS kind, NULL AS est_rows, NULL AS bytes, NULL AS partitions
+FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name`;
+  }
   if (engine === "mysql") {
     return `SELECT table_name AS name, '' AS \`schema\`, CASE table_type WHEN 'VIEW' THEN 'view' ELSE 'table' END AS kind,
   table_rows AS est_rows, data_length + index_length AS bytes, NULL AS partitions
@@ -377,6 +517,15 @@ export const parseTables = (engine, text) => parseOutput(engine, text).rows.map(
 const pgRegclass = (schema, table) => pgLiteral(`"${schema.replace(/"/g, '""')}"."${table.replace(/"/g, '""')}"`);
 
 export function columnsSql(engine, database, table) {
+  if (engine === "sqlite") {
+    // A single INTEGER PRIMARY KEY is the rowid: it is never NULL.
+    const t = pgLiteral(table.name);
+    const rowid = `p.pk = 1 AND upper(p.type) = 'INTEGER' AND (SELECT count(*) FROM pragma_table_info(${t}) k WHERE k.pk > 0) = 1`;
+    return `SELECT p.name, p.type, CASE WHEN p."notnull" OR (${rowid}) THEN 'NO' ELSE 'YES' END AS nullable, p.dflt_value AS dflt,
+  CASE WHEN p.pk > 0 THEN 'PRI' ELSE '' END AS key,
+  CASE WHEN ${rowid} THEN 'rowid' WHEN p.hidden = 2 THEN 'generated' WHEN p.hidden = 3 THEN 'generated, stored' ELSE '' END AS extra, '' AS comment
+FROM pragma_table_xinfo(${t}) p WHERE p.hidden <> 1 ORDER BY p.cid`;
+  }
   if (engine === "mysql") {
     return `SELECT column_name AS name, column_type AS type, is_nullable AS nullable, column_default AS dflt,
   column_key AS \`key\`, extra, column_comment AS comment
@@ -401,6 +550,11 @@ export const parseColumns = (engine, text) => parseOutput(engine, text).rows.map
 }));
 
 export function indexesSql(engine, database, table) {
+  if (engine === "sqlite") {
+    return `SELECT il.name, CASE WHEN il."unique" THEN 'unique' ELSE '' END AS kind,
+  (SELECT group_concat(n, ', ') FROM (SELECT coalesce(ii.name, '(expression)') AS n FROM pragma_index_info(il.name) ii ORDER BY ii.seqno)) AS columns
+FROM pragma_index_list(${pgLiteral(table.name)}) il ORDER BY il.origin = 'pk' DESC, il.name`;
+  }
   if (engine === "mysql") {
     return `SELECT index_name AS name, IF(non_unique = 0, 'unique', '') AS kind,
   GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ', ') AS columns
@@ -421,6 +575,14 @@ export const parseIndexes = (engine, text) => parseOutput(engine, text).rows.map
 
 // Foreign keys of one table, or of the whole database (table = null), one row per column pair.
 export function foreignKeysSql(engine, database, table) {
+  if (engine === "sqlite") {
+    // SQLite keys have no names. A key without a target column points to the primary key.
+    const where = table ? ` AND m.name = ${pgLiteral(table.name)}` : "";
+    return `SELECT '' AS name, m.name AS from_table, f."from" AS from_column, f."table" AS to_table,
+  coalesce(f."to", (SELECT p.name FROM pragma_table_info(f."table") p WHERE p.pk = f.seq + 1)) AS to_column, '' AS from_schema, '' AS to_schema
+FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f
+WHERE m.type = 'table'${where} ORDER BY m.name, f.id, f.seq`;
+  }
   if (engine === "mysql") {
     const where = table ? ` AND table_name = ${quoteLiteral(table.name)}` : "";
     return `SELECT constraint_name AS name, table_name AS from_table, column_name AS from_column,
@@ -447,6 +609,7 @@ export const parseForeignKeys = (engine, text) => parseOutput(engine, text).rows
 }));
 
 export function rowsSql(engine, table, columns, search) {
+  if (engine === "sqlite") return sqliteRowsSql(table, columns, search);
   const q = (n) => ident(engine, n);
   const from = engine === "mysql" ? q(table.name) : `${q(table.schema)}.${q(table.name)}`;
   const text = (c) => (engine === "mysql" ? `CAST(t.${q(c.name)} AS CHAR)` : `t.${q(c.name)}::text`);
@@ -464,8 +627,25 @@ export function rowsSql(engine, table, columns, search) {
   return parts.join(" ");
 }
 
+// SQLite: a blob shows as its size, text is cut like on the servers, LIKE needs its escape character.
+function sqliteRowsSql(table, columns, search) {
+  const q = (n) => ident("sqlite", n);
+  const text = (c) => `CAST(t.${q(c.name)} AS TEXT)`;
+  const select = columns.map((c) => `CASE WHEN typeof(t.${q(c.name)}) = 'blob' THEN '[' || length(t.${q(c.name)}) || ' bytes]' ELSE substr(${text(c)}, 1, ${CELL_LIMIT}) END AS ${q(c.name)}`).join(", ");
+  const parts = [`SELECT ${select || "*"} FROM ${q(table.name)} AS t`];
+  const term = (search ?? "").trim();
+  if (term && columns.length) {
+    const pattern = pgLiteral(likePattern(term));
+    parts.push(`WHERE ${columns.map((c) => `${text(c)} LIKE ${pattern} ESCAPE '\\'`).join(" OR ")}`);
+  }
+  const key = columns.filter((c) => c.key === "PRI");
+  if (key.length) parts.push(`ORDER BY ${key.map((c) => `t.${q(c.name)}`).join(", ")}`);
+  parts.push(`LIMIT ${ROW_LIMIT}`);
+  return parts.join(" ");
+}
+
 export function countSql(engine, table) {
-  const from = engine === "mysql" ? ident(engine, table.name) : `${ident(engine, table.schema)}.${ident(engine, table.name)}`;
+  const from = engine === "mysql" || engine === "sqlite" ? ident(engine, table.name) : `${ident(engine, table.schema)}.${ident(engine, table.name)}`;
   return `SELECT COUNT(*) AS n FROM ${from}`;
 }
 
@@ -524,7 +704,7 @@ export function splitStatements(sql) {
   return out;
 }
 
-const READ_WORDS = new Set(["select", "show", "describe", "desc", "explain", "with", "values", "table", "help"]);
+const READ_WORDS = new Set(["select", "show", "describe", "desc", "explain", "with", "values", "table", "help", "pragma"]);
 
 export const firstWord = (statement) => (String(statement).match(/^[\s(]*([A-Za-z]+)/)?.[1] ?? "").toLowerCase();
 
@@ -646,7 +826,7 @@ export function treeRows(connections, open, filter, showSystem, { pinned = null 
       continue;
     }
     const isMine = Boolean(mine.length) && conn.project === pinned;
-    const project = conn.project || "Other containers";
+    const project = conn.project || (conn.engine === "sqlite" ? "Other SQLite files" : "Other containers");
     if (project !== lastProject) {
       rows.push({ kind: "project", key: `p/${project}`, project, folder: conn.folder, pinned: isMine });
       lastProject = project;
@@ -679,6 +859,11 @@ export function treeRows(connections, open, filter, showSystem, { pinned = null 
 
 // Every column of every table in a database, for the diagram.
 export function allColumnsSql(engine, database) {
+  if (engine === "sqlite") {
+    return `SELECT m.name AS tbl, '' AS sch, p.name, p.type, CASE WHEN p.pk > 0 THEN 'PRI' ELSE '' END AS key, NULL AS parts
+FROM sqlite_master m JOIN pragma_table_info(m.name) p
+WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY m.name, p.cid`;
+  }
   if (engine === "mysql") {
     return `SELECT c.table_name AS tbl, '' AS sch, c.column_name AS name, c.column_type AS type, c.column_key AS \`key\`, NULL AS parts
 FROM information_schema.columns c JOIN information_schema.tables t

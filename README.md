@@ -1,19 +1,28 @@
 # DB Explorer for Herdr
 
-> Tested with MySQL 8.0 and 8.4, MariaDB 11 and PostgreSQL 17, in Docker and DDEV, on Linux.
+> Tested with MySQL 8.0 and 8.4, MariaDB 11 and PostgreSQL 17, in Docker and DDEV, and with SQLite
+> 3.45 files, on Linux.
 > Please report problems in the issues.
 
 ![DB Explorer: browse a table, run SQL, a refused DELETE, the database diagram](media/demo.gif)
 
 A database browser for the [Herdr](https://herdr.dev) app. It finds the MySQL, MariaDB and
-PostgreSQL databases in your Docker containers, and shows their tables, columns and rows next to
-your terminals and agents. You can also run SQL.
+PostgreSQL databases in your Docker containers and the SQLite files in your projects, and shows their
+tables, columns and rows next to your terminals and agents. You can also run SQL.
 
 ## What it does
 
 - **Finds your databases.** It lists every MySQL, MariaDB and PostgreSQL container, also stopped
   ones, grouped by project. The project comes from the DDEV and Docker Compose labels. For a
   container without labels, it comes from the folder that a container on the same network mounts.
+- **Finds your SQLite files.** It looks in the folders of your Herdr spaces and terminals, 4 levels
+  deep, for files that end in `.sqlite`, `.sqlite3`, `.db`, `.db3` or `.s3db` and start with the SQLite
+  header. It does not look in the home folder itself, in hidden folders, or in `node_modules`, `vendor`,
+  `venv`, `target`, `dist` and `build`. A file shows under the project of its git repository (or of
+  the Compose project in that folder), with its path in the project, for example `database/app.sqlite`.
+  To add another file, drop it on the sidebar. A dropped file stays in the list; click the line under
+  it to remove it. SQLite needs Python 3 (`python3`), which runs the queries with its built-in
+  `sqlite3` module.
 - **Starts with your project.** When it opens, it looks at the folder of the Herdr space you are in
   and the folders of its terminals. If a database container belongs to that project, that project
   comes first in the sidebar, marked **this project**, and its first running container opens. All
@@ -72,7 +81,8 @@ your terminals and agents. You can also run SQL.
 - **Is read-only by default.** Statements that change data run only after you switch on
   **Allow changes**. The server enforces read-only mode too
   (`SET SESSION TRANSACTION READ ONLY` for MySQL and MariaDB,
-  `default_transaction_read_only` for PostgreSQL), so a write cannot slip through.
+  `default_transaction_read_only` for PostgreSQL; a SQLite file opens with `mode=ro` and
+  `PRAGMA query_only`), so a write cannot slip through.
   The switch goes off again when you pick another container.
 - **Signs in by hand when it has to.** When a container refuses the automatic sign-in, its line in the
   sidebar says so; click it to enter host, port, user, password and database, then **Test connection**
@@ -96,7 +106,8 @@ that means.
 has root-level control of the computer: `docker inspect` shows every container's passwords in plain
 text, and `docker exec` opens a shell in any container. DB Explorer uses that access; it does not create
 it. It stores no passwords (the command names only the variable that holds one), opens no network port
-and sends no data off the computer. Its only network request is the check for new versions (see
+and sends no data off the computer. A SQLite file is read by `python3` on this computer, as you; the mod
+reads the first 16 bytes of the files whose names look like SQLite files, to check them. Its only network request is the check for new versions (see
 [Update](#update)): once a day, `git ls-remote` reads the list of release tags from GitHub. To stop it,
 click **Stop checking**.
 
@@ -137,7 +148,9 @@ click **Stop checking**.
 
 ## Install
 
-You need Docker and the Herdr app. Two programs are optional:
+You need the Herdr app, and Docker for databases in containers. These programs are optional:
+
+- **Python 3** (`python3`) opens SQLite files. Most Linux and macOS computers have it.
 
 - **Node.js or Bun** makes the diagram layouts faster and keeps the window free while they run. A
   diagram of more than about 50 tables needs one of them.
@@ -199,7 +212,7 @@ To update by hand: run `git pull` in your clone, copy the folder again, and open
 
 Close its tabs and delete `~/.config/herdr-app/mods/db-explorer/`. Its data is in
 `~/.config/herdr-app/data/db-explorer/` (saved diagram layouts, allowed Docker connections, remembered
-sign-ins without passwords, the last check for new versions); delete that folder too. Remembered passwords are in your keyring:
+sign-ins without passwords, dropped SQLite files, the last check for new versions); delete that folder too. Remembered passwords are in your keyring:
 `secret-tool clear service herdr-db-explorer`. If you merged `keys.json`, remove its two keys.
 
 ### Open a table directly
@@ -211,6 +224,7 @@ herdr-app do tab.new --mod db-explorer --name "wp_posts" \
   --props '{"container":"ddev-mysite-db","database":"db","table":"wp_posts","tab":"structure"}'
 ```
 
+For a SQLite file, `container` is `sqlite:` and the full path of the file, and the database is `main`.
 `tab` is `data`, `structure`, `sql` or `diagram`. `"help": true` opens the diagram's help card. `sql` puts a query in the editor and runs it.
 `diagram` is `all` or `around`, `depth` is the number of levels around a table (1 to 3), `layout` is `untangled`, `clustered` or `layered`, `columns` is `min` (titles only), `some` (the first
 14) or `all`, and
@@ -233,7 +247,9 @@ default the diagram uses Clustered for all tables and Untangled around one table
 
 ## Limits
 
-- Only Docker containers on this computer. Databases on other servers are not supported yet.
+- Only Docker containers and SQLite files on this computer. Databases on other servers are not supported yet.
+- SQLite tables show no row counts or sizes in the sidebar, and a SQLite foreign key has no name.
+- A SQLite file in a folder that is not in a Herdr space, or deeper than 4 levels, shows only after you drop it on the sidebar.
 - MySQL and MariaDB show no column names for a query with no rows.
 - Values are cut at 500 characters in the table view.
 - A diagram of more than 120 tables is drawn only after you confirm it.
