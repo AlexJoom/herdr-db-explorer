@@ -3,6 +3,16 @@
 All versions of DB Explorer. Each version has a tag `vX.Y.Z` and a GitHub release with the same notes.
 The version in `mods/db-explorer/mod.json` is the version of the files.
 
+## 1.9.0 (2026-12-05)
+
+- **SQLite files.** DB Explorer finds the SQLite files in the folders of your Herdr spaces and
+  terminals, and shows them under their projects, next to the containers. Browse their tables, look
+  at the structure, run SQL and draw the diagram, as for MySQL and PostgreSQL.
+- **Drop a file on the sidebar** to add a SQLite file from another folder. It stays in the list until
+  you remove it.
+- SQLite files open read-only. **Allow changes** lets statements change them.
+- SQLite needs Python 3 (`python3`). Most Linux and macOS computers have it.
+
 ## 1.8.3 (2026-12-04)
 
 - **The data grid scrolls sideways.** Before, you could not see the columns on the right. Now

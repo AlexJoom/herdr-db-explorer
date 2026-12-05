@@ -1,1 +1,1 @@
-{"version": "1.8.3", "place": "none", "title": "DB Explorer", "palette": [{"title": "DB Explorer", "command": "tab.new", "args": {"mod": "db-explorer", "name": "DB Explorer"}, "words": "database mysql mariadb postgres sql"}]}
+{"version": "1.9.0", "place": "none", "title": "DB Explorer", "palette": [{"title": "DB Explorer", "command": "tab.new", "args": {"mod": "db-explorer", "name": "DB Explorer"}, "words": "database mysql mariadb postgres sql"}]}
